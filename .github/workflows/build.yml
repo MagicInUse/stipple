@@ -78,14 +78,27 @@ jobs:
     if: github.event_name == 'release'
     needs: [windows, linux]
     runs-on: ubuntu-24.04
+    # Holds the key that updates are signed with, and only lets release tags use it.
+    environment: release
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
+          path: dist
           pattern: Stipple-*
           merge-multiple: true
+      - name: Sign the update
+        env:
+          STIPPLE_UPDATE_KEY: ${{ secrets.STIPPLE_UPDATE_KEY }}
+        run: |
+          (umask 077 && printf '%s\n' "$STIPPLE_UPDATE_KEY" > "$RUNNER_TEMP/key.pem")
+          packaging/sign-update.sh "$RUNNER_TEMP/key.pem" "$GITHUB_REF_NAME" dist
+          rm "$RUNNER_TEMP/key.pem"
       - name: Attach the downloads to the release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$GITHUB_REF_NAME" Stipple-* --repo "$GITHUB_REPOSITORY"
+        run: gh release upload "$GITHUB_REF_NAME" dist/Stipple-* dist/update.json* --repo "$GITHUB_REPOSITORY"

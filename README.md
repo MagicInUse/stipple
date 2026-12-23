@@ -82,7 +82,7 @@ system that is often `libxkbcommon-x11` (`libxkbcommon-x11-0` on Ubuntu and Debi
 | Move the window | Drag the picture |
 
 The menu can also change scenes on a timer, hide the title bar, keep Stipple on top, start it when
-you log in, limit the frame rate and turn off updates.
+you log in, limit the frame rate and turn updates on or off.
 
 ## Choose what it listens to
 
