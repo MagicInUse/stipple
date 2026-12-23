@@ -87,7 +87,7 @@ seizures in people with photosensitive epilepsy. Stipple says so when you first 
 | Move the window | Drag the picture |
 
 The menu can also change scenes on a timer, hide the title bar, keep Stipple on top, start it when
-you log in, limit the frame rate and turn updates on or off. **About Stipple** shows the version and helps you
+you log in, limit the frame rate and choose how it updates. **About Stipple** shows the version and helps you
 report a problem.
 
 ## Choose what it listens to
@@ -109,17 +109,20 @@ version of itself, and only if you allow it.
 
 ## Updates
 
-The first time it opens, Stipple asks whether it may keep itself up to date. If you say yes, it looks for a
-new version on this GitHub page when it starts and then once a day. It downloads the new version in the
-background and swaps it in, and you get it the next time Stipple starts. To have it right away, right-click
-and choose **Restart as Stipple …**.
+The first time it opens, Stipple asks how it should update. Until you choose, it stays offline.
 
-If it can't replace itself, for example because it's in a folder that only an administrator can change,
-the menu links to the download instead.
+- **Full auto:** Stipple looks for a new version on this GitHub page when it starts and then once a day. It
+  installs it in the background and restarts by itself, in the same place, once nothing has played for a
+  minute. If it's never quiet, it restarts after a day.
+- **Semi auto:** the same, but Stipple doesn't restart by itself. You get the new version the next time it
+  starts, or right away with **Restart as Stipple …** in the right-click menu.
+- **Manual:** Stipple only looks when you pick **Updates > Check for updates** in the menu.
+- **No internet:** Stipple never goes online.
 
-If you say no, Stipple never goes online. You can change your answer with **Update automatically** in the
-menu. While it's on, GitHub sees your internet address, as with any download. Versions before 0.5.0 don't
-update themselves, so download the current one once.
+You can change your choice under **Updates** in the menu. When Stipple looks for a new version, GitHub sees
+your internet address, as with any download. If Stipple can't replace itself, for example because it's in a
+folder that only an administrator can change, the menu links to the download instead. Versions before 0.5.0
+don't update themselves, so download the current one once.
 
 Every update is signed when it is built, and Stipple ignores anything without the right signature.
 

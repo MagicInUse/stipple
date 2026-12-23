@@ -38,6 +38,9 @@ pub fn cut(parts: &mut Vec<Rect>, cover: Rect) {
         .collect();
 }
 
+/// Tells the windows of all programs apart, as a number that another program understands.
+pub type WindowId = u64;
+
 #[cfg(windows)]
 mod imp {
     use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
@@ -48,12 +51,15 @@ mod imp {
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GW_HWNDPREV, GWL_EXSTYLE, GetClientRect, GetLayeredWindowAttributes, GetWindow, GetWindowLongW, IsIconic,
-        IsWindowVisible, LWA_ALPHA, MB_ICONERROR, MB_OK, MessageBoxW, WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP,
-        WS_EX_TRANSPARENT,
+        IsWindowVisible, LWA_ALPHA, MB_ICONERROR, MB_OK, MessageBoxW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+        SetWindowPos, WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
     };
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use winit::window::Window;
     use winreg::RegKey;
     use winreg::enums::HKEY_CURRENT_USER;
+
+    use super::WindowId;
 
     const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
     const RUN_NAME: &str = "Stipple";
@@ -83,11 +89,50 @@ mod imp {
         }
     }
 
+    fn handle(window: &Window) -> Option<HWND> {
+        match window.window_handle().ok()?.as_raw() {
+            RawWindowHandle::Win32(handle) => Some(handle.hwnd.get() as HWND),
+            _ => None,
+        }
+    }
+
+    /// Minimized, or on another virtual desktop.
+    pub fn put_away(window: &Window) -> bool {
+        handle(window).is_some_and(|own| unsafe { IsIconic(own) != 0 } || cloaked(own))
+    }
+
+    /// winit takes care of this when it creates the window.
+    pub fn dont_focus(_window: &Window) {}
+
+    /// The next window in front of ours. Leaves out those that are always on top, because going
+    /// behind one of them would put ours on top as well.
+    pub fn in_front(window: &Window) -> Option<WindowId> {
+        let topmost = |w| unsafe { GetWindowLongW(w, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST != 0 };
+        let mut above = handle(window)?;
+        for _ in 0..1000 {
+            above = unsafe { GetWindow(above, GW_HWNDPREV) };
+            if above.is_null() || topmost(above) {
+                return None;
+            }
+            if unsafe { IsWindowVisible(above) != 0 && IsIconic(above) == 0 } && !cloaked(above) {
+                return Some(above as usize as WindowId);
+            }
+        }
+        None
+    }
+
+    pub fn put_behind(window: &Window, other: WindowId) {
+        let Some(own) = handle(window) else { return };
+        let other = other as usize as HWND;
+        // It may have closed meanwhile.
+        if unsafe { IsWindowVisible(other) } != 0 {
+            unsafe { SetWindowPos(own, other, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE) };
+        }
+    }
+
     /// True when other windows hide all of the picture, or it is on another virtual desktop.
-    pub fn covered(window: &winit::window::Window) -> bool {
-        let Ok(handle) = window.window_handle() else { return false };
-        let RawWindowHandle::Win32(handle) = handle.as_raw() else { return false };
-        let own = handle.hwnd.get() as HWND;
+    pub fn covered(window: &Window) -> bool {
+        let Some(own) = handle(window) else { return false };
         if cloaked(own) {
             return true;
         }
@@ -188,6 +233,18 @@ mod imp {
     pub fn covered(_window: &winit::window::Window) -> bool {
         false
     }
+
+    pub fn put_away(_window: &winit::window::Window) -> bool {
+        false
+    }
+
+    pub fn dont_focus(_window: &winit::window::Window) {}
+
+    pub fn in_front(_window: &winit::window::Window) -> Option<super::WindowId> {
+        None
+    }
+
+    pub fn put_behind(_window: &winit::window::Window, _other: super::WindowId) {}
 
     pub fn window_icon() -> Option<winit::window::Icon> {
         None

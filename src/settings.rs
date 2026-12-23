@@ -39,6 +39,32 @@ impl Quality {
     }
 }
 
+/// How new versions get here.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub enum Updates {
+    /// Looks by itself, and starts the new version at a quiet moment.
+    Full,
+    /// Looks by itself, and leaves starting the new version to the user.
+    Semi,
+    /// Only looks when asked to.
+    Manual,
+    /// Never goes online.
+    Never,
+}
+
+impl Updates {
+    pub const ALL: [(Updates, &str); 4] = [
+        (Updates::Full, "Full auto: installs and restarts at a quiet moment"),
+        (Updates::Semi, "Semi auto: installs, and you choose when to restart"),
+        (Updates::Manual, "Manual: only when you check in the menu"),
+        (Updates::Never, "No internet: never goes online"),
+    ];
+
+    pub fn by_itself(self) -> bool {
+        matches!(self, Updates::Full | Updates::Semi)
+    }
+}
+
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -56,13 +82,13 @@ pub struct Settings {
     pub always_on_top: bool,
     pub title_bar: bool,
     pub fullscreen: bool,
-    /// Look for new versions and install them. Stipple never goes online without a yes, and asks
-    /// for as long as there is no answer.
-    pub update_automatically: Option<bool>,
+    /// None until the user has chosen, which counts as never.
+    pub updates: Option<Updates>,
     /// Has seen the warning about scenes that flash.
     pub knows_flashing: bool,
     pub position: Option<[i32; 2]>,
     pub size: [u32; 2],
+    pub maximized: bool,
 }
 
 impl Default for Settings {
@@ -79,10 +105,11 @@ impl Default for Settings {
             always_on_top: false,
             title_bar: true,
             fullscreen: false,
-            update_automatically: None,
+            updates: None,
             knows_flashing: false,
             position: None,
             size: [960, 540],
+            maximized: false,
         }
     }
 }
@@ -107,6 +134,10 @@ pub fn folder() -> Option<PathBuf> {
 }
 
 impl Settings {
+    pub fn updates(&self) -> Updates {
+        self.updates.unwrap_or(Updates::Never)
+    }
+
     pub fn load() -> Self {
         let Some(path) = folder().map(|f| f.join("settings.json")) else { return Self::default() };
         let Ok(text) = std::fs::read_to_string(&path) else { return Self::default() };

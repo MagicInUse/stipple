@@ -1,5 +1,5 @@
-//! Automatic updates: looks at the newest release once a day, and puts it in place of this program
-//! while that keeps running. The new version takes over the next time Stipple starts.
+//! Updates: looks at the newest release, once a day or when asked to, and puts it in place of this
+//! program while that keeps running. The new version takes over the next time Stipple starts.
 //!
 //! A release says what is in it in update.json. That file is signed with a key that only the release
 //! workflow on GitHub can use, and only the public half is in here, so whoever can change nothing but
@@ -19,6 +19,8 @@ use std::thread::Thread;
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
+
+use crate::settings::Updates;
 
 pub const CURRENT: Version = Version::parse_or_zero(env!("CARGO_PKG_VERSION"));
 
@@ -113,6 +115,15 @@ pub enum News {
     Available(Version),
 }
 
+/// What came of looking when the user asked for it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Answer {
+    /// There is news.
+    Found,
+    Newest,
+    Failed,
+}
+
 pub struct Updater {
     shared: Arc<Shared>,
     thread: Thread,
@@ -120,7 +131,11 @@ pub struct Updater {
 
 #[derive(Default)]
 struct Shared {
-    on: AtomicBool,
+    /// Look once a day.
+    by_itself: AtomicBool,
+    /// Look now.
+    asked: AtomicBool,
+    answer: Mutex<Option<Answer>>,
     news: Mutex<Option<News>>,
     /// Held while files change places.
     swapping: Mutex<()>,
@@ -128,13 +143,13 @@ struct Shared {
 
 impl Updater {
     /// None if this build can't update itself.
-    pub fn start(on: bool) -> Option<Self> {
+    pub fn start(updates: Updates) -> Option<Self> {
         let (download, inside) = DOWNLOAD?;
         let key = public_key(TEST_KEY.unwrap_or(KEY))?;
         if cfg!(debug_assertions) && TEST_RELEASES.is_none() {
             return None;
         }
-        let shared = Arc::new(Shared { on: on.into(), ..Default::default() });
+        let shared = Arc::new(Shared { by_itself: updates.by_itself().into(), ..Default::default() });
         let mut worker = Worker {
             shared: shared.clone(),
             key,
@@ -151,9 +166,23 @@ impl Updater {
         Some(Self { shared, thread: thread.thread().clone() })
     }
 
-    pub fn turn(&self, on: bool) {
-        self.shared.on.store(on, Ordering::Relaxed);
+    pub fn turn(&self, updates: Updates) {
+        self.shared.by_itself.store(updates.by_itself(), Ordering::Relaxed);
+        if updates == Updates::Never {
+            self.shared.asked.store(false, Ordering::Relaxed);
+        }
         self.thread.unpark();
+    }
+
+    /// Looks for a new version now. The answer follows.
+    pub fn look(&self) {
+        self.shared.asked.store(true, Ordering::Relaxed);
+        self.thread.unpark();
+    }
+
+    /// The answer to `look`, once.
+    pub fn answer(&self) -> Option<Answer> {
+        self.shared.answer.lock().unwrap().take()
     }
 
     pub fn news(&self) -> Option<News> {
@@ -187,36 +216,45 @@ struct Worker {
 
 impl Worker {
     fn run(&mut self) {
-        let mut next = Instant::now() + FIRST_CHECK;
+        let start = Instant::now() + FIRST_CHECK;
+        let mut next = start;
         let mut tidied = false;
         loop {
             let now = Instant::now();
-            if now < next && (self.on() || !tidied) {
-                std::thread::park_timeout(next - now);
-                continue;
-            }
-            if !tidied {
+            if !tidied && now >= start {
                 // By now the version before this one, which may have started this one, has closed.
                 tidied = true;
                 tidy();
             }
-            if !self.on() {
-                std::thread::park();
-                next = Instant::now();
+            let by_itself = self.shared.by_itself.load(Ordering::Relaxed);
+            let asked = self.shared.asked.load(Ordering::Relaxed);
+            if !asked && !(by_itself && now >= next) {
+                match (tidied, by_itself) {
+                    (false, _) => std::thread::park_timeout(start - now),
+                    (true, true) => std::thread::park_timeout(next - now),
+                    (true, false) => std::thread::park(),
+                }
                 continue;
             }
-            next = match self.check() {
-                Ok(()) => Instant::now() + CHECK_EVERY,
-                Err(e) => {
-                    log::warn!("could not update: {e}");
-                    Instant::now() + RETRY_AFTER
-                }
-            };
+            let result = self.check();
+            next = Instant::now() + if result.is_ok() { CHECK_EVERY } else { RETRY_AFTER };
+            if let Err(e) = &result {
+                log::warn!("could not update: {e}");
+            }
+            // Whoever chose to stay offline meanwhile doesn't wait for an answer anymore.
+            if asked && self.shared.asked.swap(false, Ordering::Relaxed) {
+                let found = self.shared.news.lock().unwrap().is_some();
+                *self.shared.answer.lock().unwrap() = Some(match result {
+                    Err(_) => Answer::Failed,
+                    Ok(()) if found => Answer::Found,
+                    Ok(()) => Answer::Newest,
+                });
+            }
         }
     }
 
-    fn on(&self) -> bool {
-        self.shared.on.load(Ordering::Relaxed)
+    fn may_go_online(&self) -> bool {
+        self.shared.by_itself.load(Ordering::Relaxed) || self.shared.asked.load(Ordering::Relaxed)
     }
 
     fn check(&mut self) -> Result<(), String> {
@@ -280,7 +318,7 @@ impl Worker {
         let mut body = response.body_mut().with_config().limit(limit).reader();
         let (mut all, mut chunk) = (Vec::new(), vec![0; 64 << 10]);
         loop {
-            if !self.on() {
+            if !self.may_go_online() {
                 return Err("updates were turned off".into());
             }
             match body.read(&mut chunk).map_err(|e| explain(&e))? {
@@ -556,7 +594,7 @@ mod tests {
     #[test]
     #[ignore]
     fn github_hands_out_downloads() {
-        let shared = Arc::new(Shared { on: true.into(), ..Default::default() });
+        let shared = Arc::new(Shared { asked: true.into(), ..Default::default() });
         let worker = Worker { shared, key: key().1, releases: RELEASES, download: "", inside: "", seen: CURRENT };
         let get = |file: &str| worker.get(&agent(true), &format!("{RELEASES}/latest/download/{file}"), MANIFEST_LIMIT).unwrap();
         assert!(get("Stipple-windows.zip.sha256").unwrap().ends_with(b"Stipple-windows.zip\n"));
