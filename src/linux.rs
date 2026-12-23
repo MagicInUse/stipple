@@ -11,10 +11,11 @@ use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use x11rb::connection::Connection;
 use x11rb::errors::ReplyError;
 use x11rb::protocol::shape::ConnectionExt as _;
-use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _, MapState, Window};
+use x11rb::protocol::xproto::{AtomEnum, ClientMessageEvent, ConnectionExt as _, EventMask, MapState, PropMode, Window};
 use x11rb::rust_connection::RustConnection;
+use x11rb::wrapper::ConnectionExt as _;
 
-use crate::platform::{Rect, cut};
+use crate::platform::{Rect, WindowId, cut};
 
 /// The name desktops know the program by: its .desktop file, window class and icon.
 pub const ID: &str = "stipple";
@@ -165,10 +166,13 @@ x11rb::atom_manager! {
     Atoms: AtomsCookie {
         _NET_CLIENT_LIST_STACKING,
         _NET_CURRENT_DESKTOP,
+        _NET_RESTACK_WINDOW,
         _NET_WM_DESKTOP,
         _NET_WM_OPAQUE_REGION,
         _NET_WM_STATE,
+        _NET_WM_STATE_ABOVE,
         _NET_WM_STATE_HIDDEN,
+        _NET_WM_USER_TIME,
         _NET_WM_WINDOW_OPACITY,
     }
 }
@@ -236,6 +240,31 @@ impl Desktop {
         Ok(parts.chunks_exact(4).map(inside).collect())
     }
 
+    /// The next window in front of ours, leaving out those that are always on top.
+    fn in_front(&self, own: Window) -> Result<Option<Window>, ReplyError> {
+        let windows = self.property(self.root, self.atoms._NET_CLIENT_LIST_STACKING)?;
+        for &window in windows.iter().skip_while(|w| **w != own).skip(1) {
+            let state = self.property(window, self.atoms._NET_WM_STATE)?;
+            if !state.contains(&self.atoms._NET_WM_STATE_ABOVE) && !self.hidden(window)? {
+                return Ok(Some(window));
+            }
+        }
+        Ok(None)
+    }
+
+    fn put_behind(&self, own: Window, other: Window) -> Result<(), ReplyError> {
+        const FROM_USER: u32 = 2;
+        const BELOW: u32 = 1;
+        let ask = ClientMessageEvent::new(32, own, self.atoms._NET_RESTACK_WINDOW, [FROM_USER, other, BELOW, 0, 0]);
+        let to = EventMask::SUBSTRUCTURE_NOTIFY | EventMask::SUBSTRUCTURE_REDIRECT;
+        self.x.send_event(false, self.root, to, ask)?.check()
+    }
+
+    /// Zero is how a window says that the user didn't open it.
+    fn dont_focus(&self, own: Window) -> Result<(), ReplyError> {
+        self.x.change_property32(PropMode::REPLACE, own, self.atoms._NET_WM_USER_TIME, AtomEnum::CARDINAL, &[0])?.check()
+    }
+
     fn covered(&self, own: Window) -> Result<bool, ReplyError> {
         if self.hidden(own)? {
             return Ok(true);
@@ -259,16 +288,41 @@ impl Desktop {
     }
 }
 
-/// True when the window is minimized, on another workspace, or behind other windows. On Wayland
-/// desktops only other X11 windows can be seen from here.
-pub fn covered(window: &winit::window::Window) -> bool {
+fn on_desktop<T>(window: &winit::window::Window, ask: impl FnOnce(&Desktop, Window) -> Result<T, ReplyError>) -> Option<T> {
     thread_local!(static DESKTOP: OnceCell<Option<Desktop>> = const { OnceCell::new() });
     let own = match window.window_handle().map(|h| h.as_raw()) {
         Ok(RawWindowHandle::Xlib(handle)) => handle.window as Window,
         Ok(RawWindowHandle::Xcb(handle)) => handle.window.get(),
-        _ => return false,
+        _ => return None,
     };
-    DESKTOP.with(|d| d.get_or_init(Desktop::connect).as_ref().is_some_and(|d| d.covered(own).unwrap_or(false)))
+    DESKTOP.with(|d| ask(d.get_or_init(Desktop::connect).as_ref()?, own).ok())
+}
+
+/// True when the window is minimized, on another workspace, or behind other windows. On Wayland
+/// desktops only other X11 windows can be seen from here.
+pub fn covered(window: &winit::window::Window) -> bool {
+    on_desktop(window, Desktop::covered).unwrap_or(false)
+}
+
+/// Minimized, or on another workspace.
+pub fn put_away(window: &winit::window::Window) -> bool {
+    on_desktop(window, Desktop::hidden).unwrap_or(false)
+}
+
+/// For before the window is shown: it should leave the keyboard to the window that has it.
+pub fn dont_focus(window: &winit::window::Window) {
+    on_desktop(window, Desktop::dont_focus);
+}
+
+/// The next window in front of ours, if there is one that isn't always on top.
+pub fn in_front(window: &winit::window::Window) -> Option<WindowId> {
+    on_desktop(window, Desktop::in_front)?.map(WindowId::from)
+}
+
+pub fn put_behind(window: &winit::window::Window, other: WindowId) {
+    if let Ok(other) = Window::try_from(other) {
+        on_desktop(window, |desktop, own| desktop.put_behind(own, other));
+    }
 }
 
 pub fn window_icon() -> Option<winit::window::Icon> {

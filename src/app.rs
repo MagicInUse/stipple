@@ -16,8 +16,8 @@ use crate::audio::{self, Available, DEMO_RATE, DemoTrack, Source};
 use crate::gpu::{self, Gpu, Renderer};
 use crate::platform;
 use crate::scenes::{GROUPS, Scene, Stage};
-use crate::settings::{Quality, Settings};
-use crate::update::{self, News, Updater};
+use crate::settings::{Quality, Settings, Updates};
+use crate::update::{self, Answer, News, Updater};
 
 /// Silence this long starts the fade to black.
 const QUIET_AFTER: f32 = 6.0;
@@ -32,11 +32,18 @@ const NAME_SHOWS_FOR: Duration = Duration::from_millis(2200);
 /// Messages in the middle leave after a while, so they don't burn in or keep the screen lit.
 const HINT_SHOWS_FOR: Duration = Duration::from_secs(20);
 const NEWS_SHOWS_FOR: Duration = Duration::from_secs(12);
+/// Until there is an answer, which can take a while where the internet is slow.
+const LOOKING_SHOWS_FOR: Duration = Duration::from_secs(120);
 /// Without an answer the notices of the first start leave too, and come back with the pointer.
 const NOTICE_SHOWS_FOR: Duration = Duration::from_secs(60);
 /// The second click of a double click on a notice must not answer the next one, or go full screen.
 const NOTICE_PAUSE: Duration = Duration::from_secs(1);
 const EDGE: f64 = 7.0;
+/// Restarting for a new version waits until nothing has played, and nobody has touched Stipple, for
+/// this long, so that hardly anyone notices.
+const QUIET_MOMENT: Duration = Duration::from_secs(60);
+/// Where it never gets quiet, a short gap in the picture after a day is better than no updates.
+const QUIET_ENOUGH_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
 const MAKER: &str = "https://magicapps.dev";
 const REPOSITORY: &str = env!("CARGO_PKG_REPOSITORY");
 /// How often to look whether the graphics driver is back, at first and when it takes long.
@@ -52,22 +59,33 @@ const TRIES_PER_WINDOW: u32 = 3;
 const SHUFFLE: [(u32, &str); 6] =
     [(0, "Off"), (30, "Every 30 seconds"), (60, "Every minute"), (180, "Every 3 minutes"), (600, "Every 10 minutes"), (1800, "Every 30 minutes")];
 
-/// Returns true when Stipple should start again, as the new version.
-pub fn run(demo: bool) -> Result<bool, String> {
+/// Starting again as a new version.
+#[derive(Clone, Copy)]
+pub enum Restart {
+    /// The user asked for it.
+    Asked,
+    /// Nobody did, so the new window must not get in anyone's way. It only takes the keyboard if
+    /// the old one had it, and goes behind the window that was in front of the old one.
+    ByItself { focus: bool, behind: Option<platform::WindowId> },
+}
+
+/// `began` says whether this start is such a restart. Returns the restart to do next, if any.
+pub fn run(demo: bool, began: Option<Restart>) -> Result<Option<Restart>, String> {
     let no_start = |e: String| format!("Stipple could not start.\n\n{e}");
     #[cfg(target_os = "linux")]
     crate::linux::check_desktop().map_err(no_start)?;
     let events = EventLoop::new().map_err(|e| no_start(e.to_string()))?;
-    let mut app = App { demo, screen: None, problem: None };
+    let mut app = App { demo, began, screen: None, problem: None };
     events.run_app(&mut app).map_err(|e| e.to_string())?;
     match app.problem {
         Some(problem) => Err(problem),
-        None => Ok(app.screen.is_some_and(|s| s.restart)),
+        None => Ok(app.screen.and_then(|s| s.restart)),
     }
 }
 
 struct App {
     demo: bool,
+    began: Option<Restart>,
     screen: Option<Screen>,
     problem: Option<String>,
 }
@@ -95,6 +113,8 @@ struct Screen {
     next_frame: Instant,
     last_shuffle: Instant,
     last_pointer: Instant,
+    /// The last click, key or movement of the pointer.
+    last_used: Instant,
     pointer: PhysicalPosition<f64>,
     cursor_shown: bool,
     menu_open: bool,
@@ -120,11 +140,20 @@ struct Screen {
     starts_with_system: bool,
     updater: Option<Updater>,
     news: Option<News>,
+    news_since: Instant,
     /// The news still has to be shown on the picture, which waits until that is lit.
     news_is_new: bool,
-    news_until: Instant,
+    /// What is new, or what came of looking for it.
+    message: String,
+    message_until: Instant,
+    /// The choice on the question about updates, before it is confirmed.
+    choice: Updates,
     notice_until: Instant,
-    restart: bool,
+    restart: Option<Restart>,
+    /// This start was a restart that nobody asked for.
+    unasked: bool,
+    /// The window to stay behind, until the first picture is drawn.
+    behind: Option<platform::WindowId>,
 }
 
 /// What a new user has to know or decide, one at a time.
@@ -138,6 +167,7 @@ enum Notice {
 enum Action {
     Go(Scene),
     Fullscreen,
+    LookForUpdates,
     Restart,
     Quit,
 }
@@ -145,7 +175,7 @@ enum Action {
 impl ApplicationHandler for App {
     fn resumed(&mut self, events: &ActiveEventLoop) {
         if self.screen.is_none() {
-            match Screen::open(events, self.demo) {
+            match Screen::open(events, self.demo, self.began) {
                 Ok(screen) => self.screen = Some(screen),
                 Err(problem) => {
                     self.problem = Some(format!("Stipple could not start.\n\n{problem}"));
@@ -185,6 +215,7 @@ impl ApplicationHandler for App {
         if let Some(screen) = &mut self.screen {
             platform::keep_awake(false);
             screen.remember_window();
+            screen.settings.maximized = !screen.settings.fullscreen && screen.window.is_maximized();
             screen.settings.save();
             if let Some(updater) = &screen.updater {
                 updater.settle();
@@ -290,8 +321,8 @@ fn start_interface(window: &Window, gpu: &Gpu) -> egui_winit::State {
     )
 }
 
-/// A window as it was left, not shown yet.
-fn make_window(events: &ActiveEventLoop, settings: &Settings) -> Result<Arc<Window>, String> {
+/// A window as it was left, not shown yet. `focus` says whether it takes the keyboard when it is.
+fn make_window(events: &ActiveEventLoop, settings: &Settings, focus: bool) -> Result<Arc<Window>, String> {
     let mut attributes = Window::default_attributes()
         .with_title("Stipple")
         .with_window_icon(platform::window_icon())
@@ -300,6 +331,7 @@ fn make_window(events: &ActiveEventLoop, settings: &Settings) -> Result<Arc<Wind
         .with_decorations(settings.title_bar)
         .with_window_level(level(settings.always_on_top))
         .with_theme(Some(winit::window::Theme::Dark))
+        .with_active(focus)
         .with_visible(false);
     #[cfg(target_os = "linux")]
     {
@@ -320,27 +352,46 @@ fn make_window(events: &ActiveEventLoop, settings: &Settings) -> Result<Arc<Wind
     if settings.fullscreen {
         window.set_fullscreen(Some(Fullscreen::Borderless(None)));
     }
+    if !focus {
+        platform::dont_focus(&window);
+    }
     Ok(window)
 }
 
 impl Screen {
-    fn open(events: &ActiveEventLoop, demo: bool) -> Result<Self, String> {
+    fn open(events: &ActiveEventLoop, demo: bool, began: Option<Restart>) -> Result<Self, String> {
+        let (unasked, focus, behind) = match began {
+            Some(Restart::ByItself { focus, behind }) => (true, focus, behind),
+            _ => (false, true, None),
+        };
         let settings = Settings::load();
-        let window = make_window(events, &settings)?;
+        let window = make_window(events, &settings, focus)?;
         let (graphics, config) = find_graphics(events, &window, &gpu::backends(), ROUNDS)?;
         let egui = start_interface(&window, &graphics.gpu);
         window.set_visible(true);
+        if settings.maximized && !settings.fullscreen {
+            window.set_maximized(true);
+        }
+        if let Some(other) = behind {
+            platform::put_behind(&window, other);
+        }
 
         let now = Instant::now();
+        // Whoever didn't ask for a restart shouldn't find a lit screen or messages because of it.
+        let greet_until = |time: Duration| if unasked { now } else { now + time };
+        let mut audio = Analysis::new();
+        if unasked {
+            audio.silent_for = QUIET_AFTER + 0.1;
+        }
         let seed = std::time::UNIX_EPOCH.elapsed().map_or(1, |d| d.subsec_nanos());
         Ok(Self {
             stage: Stage::new(settings.scene, seed),
             // The demo is for trying out scenes, which should not replace the program being worked on.
-            updater: if demo { None } else { Updater::start(settings.update_automatically == Some(true)) },
+            updater: if demo { None } else { Updater::start(settings.updates()) },
             feed: if demo { Feed::Demo(DemoTrack::new()) } else { Feed::Live(audio::start(settings.source.clone())) },
             settings,
             samples: vec![[0.0; 2]; HISTORY],
-            audio: Analysis::new(),
+            audio,
             egui,
             software: graphics.gpu.software,
             backend: graphics.gpu.backend,
@@ -350,15 +401,16 @@ impl Screen {
             last_frame: now,
             next_frame: now,
             last_shuffle: now,
-            last_pointer: now,
+            last_pointer: if unasked { now.checked_sub(CURSOR_HIDES_AFTER).unwrap_or(now) } else { now },
+            last_used: now,
             pointer: PhysicalPosition::default(),
             cursor_shown: true,
             menu_open: false,
-            name_until: now + NAME_SHOWS_FOR,
-            lit: 1.0,
+            name_until: greet_until(NAME_SHOWS_FOR),
+            lit: if unasked { 0.0 } else { 1.0 },
             heard_anything: false,
             status: String::new(),
-            hint_until: now + HINT_SHOWS_FOR,
+            hint_until: greet_until(HINT_SHOWS_FOR),
             minimized: false,
             refresh: 60.0,
             refresh_until: now,
@@ -372,10 +424,15 @@ impl Screen {
             recover_at: now,
             starts_with_system: platform::starts_with_system(),
             news: None,
+            news_since: now,
             news_is_new: false,
-            news_until: now,
-            notice_until: now + NOTICE_SHOWS_FOR,
-            restart: false,
+            message: String::new(),
+            message_until: now,
+            choice: Updates::Never,
+            notice_until: greet_until(NOTICE_SHOWS_FOR),
+            restart: None,
+            unasked,
+            behind,
         })
     }
 
@@ -402,6 +459,7 @@ impl Screen {
                 if (position.x - self.pointer.x).abs() + (position.y - self.pointer.y).abs() > 1.0 {
                     self.pointer = position;
                     self.last_pointer = Instant::now();
+                    self.last_used = self.last_pointer;
                     self.show_cursor(true);
                     if let Some(edge) = self.edge_under_pointer() {
                         self.window.set_cursor(CursorIcon::from(edge));
@@ -410,6 +468,7 @@ impl Screen {
             }
             WindowEvent::MouseInput { state: ElementState::Pressed, .. } => {
                 self.last_pointer = Instant::now();
+                self.last_used = self.last_pointer;
                 self.next_frame = self.last_pointer;
                 if let Some(edge) = self.edge_under_pointer() {
                     let _ = self.window.drag_resize_window(edge);
@@ -417,7 +476,8 @@ impl Screen {
                 }
             }
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed && !taken => {
-                self.next_frame = Instant::now();
+                self.last_used = Instant::now();
+                self.next_frame = self.last_used;
                 match event.logical_key.as_ref() {
                     Key::Named(NamedKey::ArrowRight) => self.go_to(self.stage.neighbour(1)),
                     Key::Named(NamedKey::ArrowLeft) => self.go_to(self.stage.neighbour(-1)),
@@ -576,7 +636,8 @@ impl Screen {
     fn replace_window(&mut self, events: &ActiveEventLoop) -> Result<(), String> {
         log::info!("the graphics can't come back in this window, so here is a new one");
         self.remember_window();
-        let window = make_window(events, &self.settings)?;
+        let in_front = platform::in_front(&self.window);
+        let window = make_window(events, &self.settings, self.window.has_focus())?;
         if self.settings.fullscreen {
             window.set_fullscreen(Some(Fullscreen::Borderless(self.window.current_monitor())));
         }
@@ -585,6 +646,10 @@ impl Screen {
         if self.minimized {
             window.set_minimized(true);
         }
+        if let Some(other) = in_front {
+            platform::put_behind(&window, other);
+        }
+        self.behind = in_front;
         self.window = window;
         self.cursor_shown = true;
         Ok(())
@@ -609,24 +674,18 @@ impl Screen {
             self.awake_requested = awake;
         }
 
-        if let Some(updater) = &self.updater {
-            let news = updater.news();
-            if news != self.news {
-                self.news = news;
-                self.news_is_new = true;
-            }
-        }
-        // A dark screen stays dark: the news can wait for the music.
-        if self.news_is_new && self.lit > 0.9 && !self.covered && !self.minimized {
-            self.news_is_new = false;
-            self.news_until = now + NEWS_SHOWS_FOR;
+        self.hear_about_updates(now);
+        if self.may_restart(now) {
+            log::info!("restarting as the new version");
+            self.restart = Some(Restart::ByItself { focus: self.window.has_focus(), behind: platform::in_front(&self.window) });
+            return true;
         }
 
         let pointer_active = now - self.last_pointer < CURSOR_HIDES_AFTER;
         if !pointer_active && !self.menu_open {
             self.show_cursor(false);
         }
-        let needs_ui = pointer_active || self.menu_open || now < self.name_until || now < self.news_until || self.notice(now).is_some() || self.hint().is_some();
+        let needs_ui = pointer_active || self.menu_open || now < self.name_until || now < self.message_until || self.notice(now).is_some() || self.hint().is_some();
         let dark = self.lit < 0.004;
         if !self.settings.pause_when_covered || self.minimized {
             self.covered = false;
@@ -652,6 +711,43 @@ impl Screen {
             }
         }
         self.draw(dt, needs_ui)
+    }
+
+    fn hear_about_updates(&mut self, now: Instant) {
+        let Some(updater) = &self.updater else { return };
+        let news = updater.news();
+        if news != self.news {
+            self.news = news;
+            self.news_since = now;
+            // A restart that comes by itself needs no message.
+            let restarts = self.settings.updates() == Updates::Full && matches!(news, Some(News::Installed(_)));
+            self.news_is_new = !restarts;
+        }
+        // Whoever asked is looking, but otherwise a dark screen stays dark: the news can wait for the music.
+        if let Some(answer) = updater.answer() {
+            self.message = match (answer, news) {
+                (Answer::Failed, _) => "Stipple could not look for a new version. Are you online?".into(),
+                (Answer::Found, Some(news)) => news_text(news),
+                _ => format!("Stipple {} is the newest version.", update::CURRENT),
+            };
+            self.message_until = now + NEWS_SHOWS_FOR;
+            self.news_is_new = false;
+        } else if self.news_is_new && self.lit > 0.9 && !self.covered && !self.minimized {
+            self.message = news.map(news_text).unwrap_or_default();
+            self.message_until = now + NEWS_SHOWS_FOR;
+            self.news_is_new = false;
+        }
+    }
+
+    /// Whether to restart as the new version without being asked.
+    fn may_restart(&self, now: Instant) -> bool {
+        self.settings.updates() == Updates::Full
+            && matches!(self.news, Some(News::Installed(_)))
+            && !self.menu_open
+            && is_quiet_moment(self.audio.silent_for, now - self.last_used, now - self.news_since)
+            // From there the new window would come up in front of the user.
+            && !self.minimized
+            && !platform::put_away(&self.window)
     }
 
     fn quality(&self) -> Quality {
@@ -689,8 +785,12 @@ impl Screen {
         let status = shared.status();
         let now = Instant::now();
         if status.text != self.status {
+            // After a restart that nobody asked for, the first one says what was so before it.
+            let known = self.unasked && self.status.is_empty();
             self.status.clone_from(&status.text);
-            self.hint_until = now + HINT_SHOWS_FOR;
+            if !known {
+                self.hint_until = now + HINT_SHOWS_FOR;
+            }
             self.heard_anything = false;
         }
         let looked_at = now < self.hint_until || now - self.last_pointer < CURSOR_HIDES_AFTER;
@@ -714,7 +814,7 @@ impl Screen {
         } else if !self.settings.knows_flashing {
             Some(Notice::Flashing)
         } else if self.updater.is_some()
-            && self.settings.update_automatically.is_none()
+            && self.settings.updates.is_none()
             && !self.just_answered(now)
         {
             Some(Notice::Updates)
@@ -757,14 +857,25 @@ impl Screen {
         gpu.queue.submit([encoder.finish()]);
         self.window.pre_present_notify();
         gpu.queue.present(surface_texture);
+        // Again, because some systems only bring the window up by now.
+        if let Some(other) = self.behind.take() {
+            platform::put_behind(&self.window, other);
+        }
 
         let mut quit = false;
         for action in actions {
             match action {
                 Action::Go(scene) => self.go_to(scene),
                 Action::Fullscreen => self.toggle_fullscreen(),
+                Action::LookForUpdates => {
+                    if let Some(updater) = &self.updater {
+                        updater.look();
+                        self.message = "Looking for a new version…".into();
+                        self.message_until = Instant::now() + LOOKING_SHOWS_FOR;
+                    }
+                }
                 Action::Restart => {
-                    self.restart = true;
+                    self.restart = Some(Restart::Asked);
                     quit = true;
                 }
                 Action::Quit => quit = true,
@@ -779,7 +890,7 @@ impl Screen {
         let before = self.settings.clone();
         let hint = self.hint();
         let name_left = self.name_until.saturating_duration_since(Instant::now()).as_secs_f32();
-        let news_left = self.news_until.saturating_duration_since(Instant::now()).as_secs_f32();
+        let message_left = self.message_until.saturating_duration_since(Instant::now()).as_secs_f32();
         let news = self.news;
         let can_update = self.updater.is_some();
         let notice = self.notice(Instant::now()).filter(|_| !self.menu_open);
@@ -794,6 +905,7 @@ impl Screen {
         let mut menu_open = false;
         let (settings, starts_with_system, scene) =
             (&mut self.settings, &mut self.starts_with_system, self.stage.scene);
+        let (message, choice) = (&self.message, &mut self.choice);
 
         let output = context.run_ui(input, |ui| {
             let area = ui.max_rect();
@@ -814,21 +926,17 @@ impl Screen {
 
             match notice {
                 Some(Notice::Flashing) => flashing(ui, &mut settings.knows_flashing),
-                Some(Notice::Updates) => question(ui, &mut settings.update_automatically),
+                Some(Notice::Updates) => question(ui, choice, &mut settings.updates),
                 None => {}
             }
 
             let painter = ui.painter();
-            if let Some(news) = news.filter(|_| news_left > 0.0) {
-                let text = match news {
-                    News::Installed(version) => format!("Stipple {version} is ready. Right-click to restart."),
-                    News::Available(version) => format!("Stipple {version} is out. Right-click to get it."),
-                };
-                let alpha = (news_left * 2.0).min(1.0);
+            if message_left > 0.0 {
+                let alpha = (message_left * 2.0).min(1.0);
                 let at = area.left_top() + egui::vec2(20.0, 18.0);
                 let font = FontId::proportional(16.0);
-                painter.text(at + egui::vec2(1.0, 1.5), Align2::LEFT_TOP, &text, font.clone(), Color32::BLACK.gamma_multiply(alpha));
-                painter.text(at, Align2::LEFT_TOP, &text, font, Color32::WHITE.gamma_multiply(alpha));
+                painter.text(at + egui::vec2(1.0, 1.5), Align2::LEFT_TOP, message, font.clone(), Color32::BLACK.gamma_multiply(alpha));
+                painter.text(at, Align2::LEFT_TOP, message, font, Color32::WHITE.gamma_multiply(alpha));
             }
             if let Some(hint) = &hint {
                 let gray = Color32::from_gray(150);
@@ -908,10 +1016,13 @@ impl Screen {
         if self.settings.title_bar != before.title_bar {
             self.window.set_decorations(self.settings.title_bar);
         }
-        if self.settings.update_automatically != before.update_automatically
+        if self.settings.updates != before.updates
             && let Some(updater) = &self.updater
         {
-            updater.turn(self.settings.update_automatically == Some(true));
+            updater.turn(self.settings.updates());
+            if self.settings.updates() == Updates::Never {
+                self.message_until = Instant::now();
+            }
         }
         if self.settings.knows_flashing != before.knows_flashing {
             self.notice_until = Instant::now() + NOTICE_SHOWS_FOR;
@@ -970,7 +1081,7 @@ fn panel(ui: &mut egui::Ui, title: &str, text: &str, buttons: impl FnOnce(&mut e
             ui.set_max_width(room.clamp(120.0, 340.0));
             ui.strong(title);
             ui.label(text);
-            ui.horizontal(buttons);
+            buttons(ui);
         });
     });
 }
@@ -982,17 +1093,45 @@ fn flashing(ui: &mut egui::Ui, known: &mut bool) {
     panel(ui, "Some scenes flash", text, |ui| *known |= ui.button("OK").clicked());
 }
 
-/// Asks once whether Stipple may go online for updates.
-fn question(ui: &mut egui::Ui, answer: &mut Option<bool>) {
-    let text = "It would look for new versions on GitHub, at the start and once a day. Otherwise it never goes online. You can change this in the menu.";
-    panel(ui, "Should Stipple keep itself up to date?", text, |ui| {
-        if ui.button("Yes, update automatically").clicked() {
-            *answer = Some(true);
+/// Asks once how new versions should get here. What applies without an answer is selected.
+fn question(ui: &mut egui::Ui, choice: &mut Updates, answer: &mut Option<Updates>) {
+    let text = "Stipple gets new versions from GitHub and goes online for nothing else. You can change this in the menu.";
+    panel(ui, "How should Stipple update?", text, |ui| {
+        for (updates, label) in Updates::ALL {
+            ui.radio_value(choice, updates, label);
         }
-        if ui.button("No, stay offline").clicked() {
-            *answer = Some(false);
+        if ui.button("OK").clicked() {
+            *answer = Some(*choice);
         }
     });
+}
+
+fn update_menu(ui: &mut egui::Ui, settings: &mut Settings, actions: &mut Vec<Action>) {
+    for (updates, label) in Updates::ALL {
+        if ui.radio(settings.updates() == updates, label).clicked() {
+            settings.updates = Some(updates);
+        }
+    }
+    ui.separator();
+    let online = settings.updates() != Updates::Never;
+    let look = ui.add_enabled(online, egui::Button::new("Check for updates"));
+    if look.on_disabled_hover_text("Choose something other than \"No internet\" first").clicked() {
+        actions.push(Action::LookForUpdates);
+        ui.close();
+    }
+}
+
+fn news_text(news: News) -> String {
+    match news {
+        News::Installed(version) => format!("Stipple {version} is ready. Right-click to restart."),
+        News::Available(version) => format!("Stipple {version} is out. Right-click to get it."),
+    }
+}
+
+/// Whether hardly anyone would notice a restart now. All of these are how long something is ago or
+/// has lasted: the silence, the last use of Stipple, and the arrival of the new version.
+fn is_quiet_moment(silent_for: f32, used: Duration, ready: Duration) -> bool {
+    used >= QUIET_MOMENT && (silent_for >= QUIET_MOMENT.as_secs_f32() || ready >= QUIET_ENOUGH_AFTER)
 }
 
 fn about(ui: &mut egui::Ui) {
@@ -1096,11 +1235,7 @@ fn menu(
         }
     }
     if can_update {
-        let mut on = settings.update_automatically == Some(true);
-        let hover = "Looks on GitHub once a day. Turned off, Stipple never goes online";
-        if ui.checkbox(&mut on, "Update automatically").on_hover_text(hover).changed() {
-            settings.update_automatically = Some(on);
-        }
+        ui.menu_button("Updates", |ui| update_menu(ui, settings, actions));
     }
     ui.menu_button("Quality", |ui| {
         for (quality, label) in Quality::ALL {
@@ -1115,5 +1250,22 @@ fn menu(
     ui.menu_button("About Stipple", about);
     if ui.button("Quit").clicked() {
         actions.push(Action::Quit);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restarts_wait_for_a_quiet_moment() {
+        let (second, minute, day) = (Duration::from_secs(1), QUIET_MOMENT, QUIET_ENOUGH_AFTER);
+        assert!(is_quiet_moment(60.0, minute, second));
+        assert!(!is_quiet_moment(59.0, minute, second));
+        assert!(!is_quiet_moment(60.0, second, second));
+        // It never gets quiet.
+        assert!(!is_quiet_moment(0.0, minute, day - second));
+        assert!(is_quiet_moment(0.0, minute, day));
+        assert!(!is_quiet_moment(0.0, second, day));
     }
 }
