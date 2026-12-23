@@ -21,7 +21,7 @@ use pulseaudio::protocol::{
 };
 
 use crate::apps::App;
-use crate::audio::{Available, Device, Shared, Source};
+use crate::audio::{Available, Device, Line, Shared, Source};
 
 const RATE: u32 = 48_000;
 const FRAME: usize = 8;
@@ -53,9 +53,9 @@ pub fn still_right(open: &Open, _: &Source) -> bool {
     open.thread.as_ref().is_some_and(|t| !t.is_finished())
 }
 
-pub fn open(shared: &Arc<Shared>, source: &Source) -> Result<(Open, f32, String), String> {
+pub fn open(shared: &Arc<Shared>, source: &Source) -> Result<(Open, f32, Line), Line> {
     let mut server = Server::connect()?;
-    let failed = |e: Problem| format!("Can't listen to {}: {e}", source.name());
+    let failed = |e: Problem| Line::new(source, source.name(), |n| format!("Can't listen to {n}: {e}"));
     server.subscribe().map_err(failed)?;
     let (feed, name) = match source {
         Source::Everything => {
@@ -66,7 +66,9 @@ pub fn open(shared: &Arc<Shared>, source: &Source) -> Result<(Open, f32, String)
         }
         Source::Output(device) | Source::Input(device) => {
             let missing = |e: Problem| match e {
-                Problem::Refused(protocol::PulseError::NoEntity) => format!("{} isn't connected", device.name),
+                Problem::Refused(protocol::PulseError::NoEntity) => {
+                    Line::new(source, &device.name, |n| format!("{n} isn't connected"))
+                }
                 e => failed(e),
             };
             let id = CString::new(device.id.as_str()).map_err(|e| e.to_string())?;
@@ -101,7 +103,7 @@ pub fn open(shared: &Arc<Shared>, source: &Source) -> Result<(Open, f32, String)
             }
         })
         .map_err(|e| e.to_string())?;
-    Ok((Open { stop, thread: Some(thread) }, RATE as f32, format!("Listening to {name}")))
+    Ok((Open { stop, thread: Some(thread) }, RATE as f32, Line::new(source, &name, |n| format!("Listening to {n}"))))
 }
 
 pub fn available() -> Available {
@@ -184,7 +186,7 @@ impl AppStreams {
                     self.channels.insert(stream, channel);
                 }
                 // It may have ended in the meantime.
-                Err(Problem::Refused(e)) => log::info!("could not listen to a stream of {}: {e}", self.app),
+                Err(Problem::Refused(e)) => log::info!("could not listen to a stream of the app: {e}"),
                 Err(e) => return Err(e),
             }
         }
