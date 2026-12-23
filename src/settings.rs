@@ -104,7 +104,7 @@ impl Settings {
         let Some(path) = folder().map(|f| f.join("settings.json")) else { return Self::default() };
         let Ok(text) = std::fs::read_to_string(&path) else { return Self::default() };
         let mut settings: Settings = serde_json::from_str(&text).unwrap_or_else(|e| {
-            log::warn!("ignoring {}: {e}", path.display());
+            log::warn!("ignoring settings.json: {e}");
             Self::default()
         });
         settings.size = settings.size.map(|s| s.clamp(160, 16_384));

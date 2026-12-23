@@ -46,6 +46,38 @@ impl Source {
             Source::App { name, .. } => name,
         }
     }
+
+    /// What the log says instead of a name.
+    fn kind(&self) -> &'static str {
+        match self {
+            Source::Everything => "the default output",
+            Source::Output(_) => "a chosen output",
+            Source::Input(_) => "a chosen input",
+            Source::App { .. } => "one app",
+        }
+    }
+}
+
+/// A line about the source. The screen names the app or device; the log doesn't, because people
+/// attach it to public issues.
+pub struct Line {
+    shown: String,
+    logged: String,
+}
+
+impl Line {
+    /// `words` puts a name into the sentence.
+    pub fn new(source: &Source, name: &str, words: impl Fn(&str) -> String) -> Self {
+        Self { shown: words(name), logged: words(source.kind()) }
+    }
+}
+
+/// For lines that name nothing.
+impl<T: Into<String>> From<T> for Line {
+    fn from(text: T) -> Self {
+        let shown = text.into();
+        Self { logged: shown.clone(), shown }
+    }
 }
 
 /// What can be picked right now.
@@ -186,12 +218,13 @@ fn run(shared: &Arc<Shared>) {
     loop {
         *shared.reopen.lock().unwrap() = false;
         let source = shared.source.lock().unwrap().clone();
-        let (open, status) = match system::open(shared, &source) {
-            Ok((open, sample_rate, text)) => (Some(open), Status { sample_rate, listening: true, text }),
-            Err(text) => (None, Status { sample_rate: 48_000.0, listening: false, text }),
+        let (open, sample_rate, line) = match system::open(shared, &source) {
+            Ok((open, sample_rate, line)) => (Some(open), sample_rate, line),
+            Err(line) => (None, 48_000.0, line),
         };
+        let status = Status { sample_rate, listening: open.is_some(), text: line.shown };
         if status.text != last_text {
-            log::info!("{}", status.text);
+            log::info!("{}", line.logged);
             last_text.clone_from(&status.text);
         }
         *shared.status.lock().unwrap() = status;
@@ -275,5 +308,17 @@ impl DemoTrack {
         let length = history.len();
         history.extend((0..frames).map(|_| self.next()));
         history.drain(..history.len() - length);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_are_shown_but_not_logged() {
+        let source = Source::App { exe: "Secret.exe".into(), name: "Secret".into() };
+        let line = Line::new(&source, source.name(), |n| format!("Listening to {n}"));
+        assert_eq!((&*line.shown, &*line.logged), ("Listening to Secret", "Listening to one app"));
     }
 }
