@@ -1,0 +1,115 @@
+<div align="center">
+
+<img src="assets/stipple.png" width="96" alt="">
+
+# Stipple
+
+**A music visualizer for Windows that reacts to anything your PC plays.**
+
+[**Download for Windows**](https://github.com/MagicInUse/stipple/releases/latest/download/Stipple-windows.zip) · free, no account, no install
+
+<sub>by <a href="https://magicapps.dev">MagicApps</a></sub>
+
+![Loops](docs/loops.jpg)
+
+</div>
+
+Put something on in Spotify, a browser, a game or any other program, and Stipple turns it into
+moving light. It listens to what your PC is already playing, so there is nothing to connect or set
+up. Leave it in a small window, or run it full screen on a spare monitor all day.
+
+## What it looks like
+
+<table>
+  <tr>
+    <td width="33%" align="center"><img src="docs/equalizer.jpg" alt="Equalizer"><br>Equalizer</td>
+    <td width="33%" align="center"><img src="docs/blue-haze.jpg" alt="Blue haze"><br>Blue haze</td>
+    <td width="33%" align="center"><img src="docs/bonfire.jpg" alt="Bonfire"><br>Bonfire</td>
+  </tr>
+  <tr>
+    <td width="33%" align="center"><img src="docs/tunnel.jpg" alt="Tunnel"><br>Tunnel</td>
+    <td width="33%" align="center"><img src="docs/mirrors.jpg" alt="Mirrors"><br>Mirrors</td>
+    <td width="33%" align="center"><img src="docs/whirlpool.jpg" alt="Whirlpool"><br>Whirlpool</td>
+  </tr>
+  <tr>
+    <td width="33%" align="center"><img src="docs/orbits.jpg" alt="Orbits"><br>Orbits</td>
+    <td width="33%" align="center"><img src="docs/vines.jpg" alt="Vines"><br>Vines</td>
+    <td width="33%" align="center"><img src="docs/fireflies.jpg" alt="Fireflies"><br>Fireflies</td>
+  </tr>
+</table>
+
+These are screenshots of the app playing along to real music. The one at the top is Loops, and there
+are 13 scenes in all.
+
+## Get started
+
+1. [Download the zip](https://github.com/MagicInUse/stipple/releases/latest/download/Stipple-windows.zip) and unzip it anywhere.
+2. Run `Stipple.exe` and play some music.
+3. Right-click the picture for scenes and settings.
+
+It needs 64-bit Windows 10 or 11.
+
+Stipple isn't code-signed, so Windows may say it protected your PC the first time you run it. If you
+downloaded it from this page, choose **More info**, then **Run anyway**. The download is built from
+this source code by [GitHub Actions](.github/workflows/build.yml).
+
+## Controls
+
+| To do this | Do this |
+| --- | --- |
+| Open the menu | Right-click |
+| Go full screen | Double-click, F11, F or Enter (Esc leaves) |
+| Change scene | Left or right arrow |
+| Jump to a random scene | Space |
+| Move the window | Drag the picture |
+
+The menu can also change scenes on a timer, hide the title bar, keep Stipple on top, start it with
+Windows and limit the frame rate.
+
+## Choose what it listens to
+
+Right-click and open **Listen to**:
+
+- **Everything you hear** is the default.
+- **Only this app** follows one program and ignores the rest. Start playback first if it isn't
+  listed. This needs Windows 10 version 2004 or later.
+- **Output device** stays with one set of speakers or headphones.
+- **Microphone or other input** reacts to a microphone or line in.
+
+Stipple never records or saves sound, and it doesn't connect to the internet.
+
+## Made to stay on
+
+- In a small window, Task Manager shows about 50 MB of memory and 15% of one CPU core on a PC with Intel
+  Iris Xe graphics.
+- It fades to black and stops drawing after a few seconds of silence, and wakes up with the music.
+- It pauses while other windows cover it. If you capture Stipple in OBS from behind other windows,
+  turn off **Pause when covered** in the menu.
+
+## If something goes wrong
+
+Stipple is new and has been tested on only one PC so far, so reports from other hardware are welcome.
+
+Settings and a log are in `%APPDATA%\Stipple`. If the picture is broken or the app closes at
+startup, set the environment variable `STIPPLE_BACKEND` to `dx12` or `vulkan` to force one way of
+drawing. If that doesn't help, [open an issue](https://github.com/MagicInUse/stipple/issues) and
+attach `stipple.log`. The log can include the names of your audio devices and apps.
+
+<details>
+<summary><b>Build it yourself</b></summary>
+
+Stipple is written in Rust. On Windows, run `cargo build --release`.
+
+From Linux, install `mingw-w64`, run `rustup target add x86_64-pc-windows-gnu`, then
+`cargo build --release --target x86_64-pc-windows-gnu`.
+
+`stipple --demo` plays a silent built-in track to the visuals, which helps when working on scenes.
+Each scene is defined in [`src/scenes.rs`](src/scenes.rs) and drawn by
+[`src/shader.wgsl`](src/shader.wgsl).
+
+</details>
+
+## License
+
+Stipple is free to use, change and share under the [MIT license](LICENSE). The open source
+parts it is built on are listed in [licenses/THIRD-PARTY.txt](licenses/THIRD-PARTY.txt).

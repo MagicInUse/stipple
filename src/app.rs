@@ -1,0 +1,768 @@
+//! The window: timing, keyboard, right-click menu, and resting when nothing plays.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use egui::{Align2, Color32, FontId, Sense, ViewportId};
+use winit::application::ApplicationHandler;
+use winit::dpi::{PhysicalPosition, PhysicalSize};
+use winit::event::{ElementState, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::keyboard::{Key, NamedKey};
+use winit::window::{CursorIcon, Fullscreen, ResizeDirection, Window, WindowId, WindowLevel};
+
+use crate::analysis::{Analysis, HISTORY, approach};
+use crate::audio::{self, Available, DEMO_RATE, DemoTrack, Source};
+use crate::gpu::{self, Gpu, Renderer};
+use crate::platform;
+use crate::scenes::{GROUPS, Scene, Stage};
+use crate::settings::{Quality, Settings};
+
+/// Silence this long starts the fade to black.
+const QUIET_AFTER: f32 = 6.0;
+/// How often to listen for music while the screen is dark.
+const DARK_CHECK: Duration = Duration::from_millis(100);
+/// How often to look up the refresh rate, which changes when the window moves to another monitor.
+const REFRESH_CHECK: Duration = Duration::from_secs(2);
+/// How often to check whether other windows hide the picture.
+const COVERED_CHECK: Duration = Duration::from_millis(500);
+const CURSOR_HIDES_AFTER: Duration = Duration::from_millis(2500);
+const NAME_SHOWS_FOR: Duration = Duration::from_millis(2200);
+/// Messages in the middle leave after a while, so they don't burn in or keep the screen lit.
+const HINT_SHOWS_FOR: Duration = Duration::from_secs(20);
+const EDGE: f64 = 7.0;
+
+const SHUFFLE: [(u32, &str); 6] =
+    [(0, "Off"), (30, "Every 30 seconds"), (60, "Every minute"), (180, "Every 3 minutes"), (600, "Every 10 minutes"), (1800, "Every 30 minutes")];
+
+pub fn run(demo: bool) -> Result<(), String> {
+    let events = EventLoop::new().map_err(|e| e.to_string())?;
+    let mut app = App { demo, screen: None, problem: None };
+    events.run_app(&mut app).map_err(|e| e.to_string())?;
+    app.problem.map_or(Ok(()), Err)
+}
+
+struct App {
+    demo: bool,
+    screen: Option<Screen>,
+    problem: Option<String>,
+}
+
+enum Feed {
+    Live(Arc<audio::Shared>),
+    Demo(DemoTrack),
+}
+
+struct Screen {
+    settings: Settings,
+    feed: Feed,
+    samples: Vec<[f32; 2]>,
+    audio: Analysis,
+    stage: Stage,
+    renderer: Renderer,
+    egui: egui_winit::State,
+    egui_renderer: egui_wgpu::Renderer,
+    surface: wgpu::Surface<'static>,
+    config: wgpu::SurfaceConfiguration,
+    gpu: Gpu,
+    window: Arc<Window>,
+
+    last_frame: Instant,
+    next_frame: Instant,
+    last_shuffle: Instant,
+    last_pointer: Instant,
+    pointer: PhysicalPosition<f64>,
+    cursor_shown: bool,
+    menu_open: bool,
+    name_until: Instant,
+    /// 1 while awake, falls to 0 when it goes dark in silence.
+    lit: f32,
+    heard_anything: bool,
+    status: String,
+    hint_until: Instant,
+    minimized: bool,
+    /// Refresh rate of the monitor, and when to ask Windows about it again.
+    refresh: f32,
+    refresh_until: Instant,
+    /// The last run of the interface drew something, so it has to run again to clear it.
+    ui_visible: bool,
+    covered: bool,
+    covered_until: Instant,
+    awake_requested: bool,
+    starts_with_system: bool,
+}
+
+/// What the menu asked for, applied once egui is done borrowing.
+enum Action {
+    Go(Scene),
+    Fullscreen,
+    Quit,
+}
+
+impl ApplicationHandler for App {
+    fn resumed(&mut self, events: &ActiveEventLoop) {
+        if self.screen.is_none() {
+            match Screen::open(events, self.demo) {
+                Ok(screen) => self.screen = Some(screen),
+                Err(problem) => {
+                    self.problem = Some(problem);
+                    events.exit();
+                }
+            }
+        }
+    }
+
+    fn window_event(&mut self, events: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
+        if let Some(screen) = &mut self.screen
+            && screen.on_event(event)
+        {
+            events.exit();
+        }
+    }
+
+    fn about_to_wait(&mut self, events: &ActiveEventLoop) {
+        if let Some(screen) = &mut self.screen {
+            let now = Instant::now();
+            if now >= screen.next_frame {
+                screen.window.request_redraw();
+                events.set_control_flow(ControlFlow::Wait);
+            } else {
+                events.set_control_flow(ControlFlow::WaitUntil(screen.next_frame));
+            }
+        }
+    }
+
+    fn exiting(&mut self, _: &ActiveEventLoop) {
+        if let Some(screen) = &mut self.screen {
+            platform::keep_awake(false);
+            screen.remember_window();
+            screen.settings.save();
+        }
+    }
+}
+
+fn window_icon() -> Option<winit::window::Icon> {
+    #[cfg(windows)]
+    {
+        use winit::platform::windows::IconExtWindows;
+        // build.rs embeds the icon as resource 1.
+        winit::window::Icon::from_resource(1, None).ok()
+    }
+    #[cfg(not(windows))]
+    None
+}
+
+fn level(on_top: bool) -> WindowLevel {
+    if on_top { WindowLevel::AlwaysOnTop } else { WindowLevel::Normal }
+}
+
+type Graphics = (wgpu::Surface<'static>, wgpu::SurfaceConfiguration, Gpu, Renderer);
+
+fn start_graphics(window: &Arc<Window>, backends: wgpu::Backends) -> Result<Graphics, String> {
+    let instance = gpu::instance(backends);
+    let surface = instance.create_surface(window.clone()).map_err(|e| e.to_string())?;
+    let (gpu, adapter) = Gpu::new(&instance, Some(&surface))?;
+    let size = window.inner_size();
+    let mut config = surface
+        .get_default_config(&adapter, size.width.max(1), size.height.max(1))
+        .ok_or("the graphics adapter cannot draw to this window")?;
+    // The shaders work in display (gamma) values, so avoid a second conversion.
+    let formats = surface.get_capabilities(&adapter).formats;
+    config.format = formats.iter().copied().find(|f| !f.is_srgb()).unwrap_or(config.format);
+    config.present_mode = wgpu::PresentMode::AutoVsync;
+    config.desired_maximum_frame_latency = 1;
+
+    // A driver that rejects a shader should lead to the next backend, not a crash.
+    let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let internal = gpu.device.push_error_scope(wgpu::ErrorFilter::Internal);
+    surface.configure(&gpu.device, &config);
+    let renderer = Renderer::new(&gpu, config.format);
+    let errors = [pollster::block_on(internal.pop()), pollster::block_on(scope.pop())];
+    if let Some(error) = errors.into_iter().flatten().next() {
+        return Err(error.to_string());
+    }
+    Ok((surface, config, gpu, renderer))
+}
+
+impl Screen {
+    fn open(events: &ActiveEventLoop, demo: bool) -> Result<Self, String> {
+        let settings = Settings::load();
+        let mut attributes = Window::default_attributes()
+            .with_title("Stipple")
+            .with_window_icon(window_icon())
+            .with_inner_size(PhysicalSize::new(settings.size[0], settings.size[1]))
+            .with_min_inner_size(PhysicalSize::new(160, 90))
+            .with_decorations(settings.title_bar)
+            .with_window_level(level(settings.always_on_top))
+            .with_theme(Some(winit::window::Theme::Dark))
+            .with_visible(false);
+        // Only go back to a spot that is still on a connected monitor.
+        let on_a_monitor = |[x, y]: [i32; 2]| {
+            events.available_monitors().any(|m| {
+                let (p, s) = (m.position(), m.size());
+                x + 80 > p.x && x < p.x + s.width as i32 - 40 && y + 10 > p.y && y < p.y + s.height as i32 - 40
+            })
+        };
+        if let Some(p) = settings.position.filter(|&p| on_a_monitor(p)) {
+            attributes = attributes.with_position(PhysicalPosition::new(p[0], p[1]));
+        }
+        let window = Arc::new(events.create_window(attributes).map_err(|e| e.to_string())?);
+        if settings.fullscreen {
+            window.set_fullscreen(Some(Fullscreen::Borderless(None)));
+        }
+
+        let mut problems = Vec::new();
+        let mut started = None;
+        for backends in gpu::backends() {
+            match start_graphics(&window, backends) {
+                Ok(graphics) => {
+                    started = Some(graphics);
+                    break;
+                }
+                Err(e) => {
+                    log::warn!("{backends:?}: {e}");
+                    problems.push(format!("{backends:?}: {e}"));
+                }
+            }
+        }
+        let (surface, config, gpu, renderer) = started.ok_or_else(|| problems.join("\n"))?;
+
+        let context = egui::Context::default();
+        context.set_theme(egui::Theme::Dark);
+        let egui = egui_winit::State::new(
+            context,
+            ViewportId::ROOT,
+            &window,
+            Some(window.scale_factor() as f32),
+            None,
+            Some(gpu.device.limits().max_texture_dimension_2d as usize),
+        );
+        let egui_renderer = egui_wgpu::Renderer::new(&gpu.device, config.format, Default::default());
+        window.set_visible(true);
+
+        let now = Instant::now();
+        let seed = std::time::UNIX_EPOCH.elapsed().map_or(1, |d| d.subsec_nanos());
+        Ok(Self {
+            stage: Stage::new(settings.scene, seed),
+            feed: if demo { Feed::Demo(DemoTrack::new()) } else { Feed::Live(audio::start(settings.source.clone())) },
+            settings,
+            samples: vec![[0.0; 2]; HISTORY],
+            audio: Analysis::new(),
+            renderer,
+            egui,
+            egui_renderer,
+            surface,
+            config,
+            gpu,
+            window,
+            last_frame: now,
+            next_frame: now,
+            last_shuffle: now,
+            last_pointer: now,
+            pointer: PhysicalPosition::default(),
+            cursor_shown: true,
+            menu_open: false,
+            name_until: now + NAME_SHOWS_FOR,
+            lit: 1.0,
+            heard_anything: false,
+            status: String::new(),
+            hint_until: now + HINT_SHOWS_FOR,
+            minimized: false,
+            refresh: 60.0,
+            refresh_until: now,
+            ui_visible: true,
+            covered: false,
+            covered_until: now,
+            awake_requested: false,
+            starts_with_system: platform::starts_with_system(),
+        })
+    }
+
+    /// Returns true when the program should end.
+    fn on_event(&mut self, event: WindowEvent) -> bool {
+        let taken = self.egui.on_window_event(&self.window, &event).consumed;
+        match event {
+            WindowEvent::CloseRequested => return true,
+            WindowEvent::Resized(size) => {
+                self.minimized = size.width == 0 || size.height == 0;
+                if !self.minimized {
+                    self.config.width = size.width;
+                    self.config.height = size.height;
+                    self.surface.configure(&self.gpu.device, &self.config);
+                    self.remember_window();
+                    self.next_frame = Instant::now();
+                }
+            }
+            WindowEvent::Moved(_) => self.remember_window(),
+            WindowEvent::CursorMoved { position, .. } => {
+                // Windows repeats this event while the pointer rests; only real movement counts.
+                if (position.x - self.pointer.x).abs() + (position.y - self.pointer.y).abs() > 1.0 {
+                    self.pointer = position;
+                    self.last_pointer = Instant::now();
+                    self.show_cursor(true);
+                    if let Some(edge) = self.edge_under_pointer() {
+                        self.window.set_cursor(CursorIcon::from(edge));
+                    }
+                }
+            }
+            WindowEvent::MouseInput { state: ElementState::Pressed, .. } => {
+                self.last_pointer = Instant::now();
+                self.next_frame = self.last_pointer;
+                if let Some(edge) = self.edge_under_pointer() {
+                    let _ = self.window.drag_resize_window(edge);
+                    self.release_pointer();
+                }
+            }
+            WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed && !taken => {
+                self.next_frame = Instant::now();
+                match event.logical_key.as_ref() {
+                    Key::Named(NamedKey::ArrowRight) => self.go_to(self.stage.neighbour(1)),
+                    Key::Named(NamedKey::ArrowLeft) => self.go_to(self.stage.neighbour(-1)),
+                    Key::Named(NamedKey::Space) if !event.repeat => {
+                        let scene = self.stage.random_other();
+                        self.go_to(scene);
+                    }
+                    Key::Named(NamedKey::F11 | NamedKey::Enter) | Key::Character("f" | "F") if !event.repeat => {
+                        self.toggle_fullscreen();
+                    }
+                    Key::Named(NamedKey::Escape) if self.settings.fullscreen => self.toggle_fullscreen(),
+                    _ => {}
+                }
+            }
+            WindowEvent::RedrawRequested => return self.redraw(),
+            _ => {}
+        }
+        false
+    }
+
+    fn remember_window(&mut self) {
+        if self.settings.fullscreen || self.window.is_maximized() || self.window.is_minimized() == Some(true) {
+            return;
+        }
+        if let Ok(p) = self.window.outer_position() {
+            self.settings.position = Some([p.x, p.y]);
+        }
+        let size = self.window.inner_size();
+        if size.width > 0 && size.height > 0 {
+            self.settings.size = [size.width, size.height];
+        }
+    }
+
+    fn go_to(&mut self, scene: Scene) {
+        self.stage.go_to(scene);
+        self.settings.scene = scene;
+        self.settings.save();
+        self.last_shuffle = Instant::now();
+        self.name_until = self.last_shuffle + NAME_SHOWS_FOR;
+    }
+
+    fn toggle_fullscreen(&mut self) {
+        self.remember_window();
+        self.settings.fullscreen = !self.settings.fullscreen;
+        self.window.set_fullscreen(self.settings.fullscreen.then_some(Fullscreen::Borderless(None)));
+        self.settings.save();
+    }
+
+    fn show_cursor(&mut self, show: bool) {
+        if show != self.cursor_shown {
+            self.window.set_cursor_visible(show);
+            self.cursor_shown = show;
+        }
+    }
+
+    /// Without a title bar the system gives no resize borders, so provide them.
+    fn edge_under_pointer(&self) -> Option<ResizeDirection> {
+        if self.settings.title_bar || self.settings.fullscreen || self.menu_open {
+            return None;
+        }
+        let edge = EDGE * self.window.scale_factor();
+        let (w, h) = (self.config.width as f64, self.config.height as f64);
+        let PhysicalPosition { x, y } = self.pointer;
+        Some(match (x < edge, x > w - edge, y < edge, y > h - edge) {
+            (true, _, true, _) => ResizeDirection::NorthWest,
+            (_, true, true, _) => ResizeDirection::NorthEast,
+            (true, _, _, true) => ResizeDirection::SouthWest,
+            (_, true, _, true) => ResizeDirection::SouthEast,
+            (true, ..) => ResizeDirection::West,
+            (_, true, ..) => ResizeDirection::East,
+            (_, _, true, _) => ResizeDirection::North,
+            (_, _, _, true) => ResizeDirection::South,
+            _ => return None,
+        })
+    }
+
+    /// The system swallows the button release after a window drag, so tell egui about it.
+    fn release_pointer(&mut self) {
+        let scale = self.window.scale_factor();
+        let pos = egui::pos2((self.pointer.x / scale) as f32, (self.pointer.y / scale) as f32);
+        self.egui.egui_input_mut().events.push(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: Default::default(),
+        });
+    }
+
+    fn listen(&mut self, dt: f32) {
+        let rate = match &mut self.feed {
+            Feed::Live(shared) => {
+                shared.latest(&mut self.samples);
+                shared.status().sample_rate
+            }
+            Feed::Demo(track) => {
+                track.fill(&mut self.samples, (DEMO_RATE * dt) as usize);
+                DEMO_RATE
+            }
+        };
+        self.audio.update(&self.samples, rate, dt);
+        self.heard_anything |= self.audio.silent_for == 0.0;
+    }
+
+    /// Returns true when the program should end.
+    fn redraw(&mut self) -> bool {
+        let now = Instant::now();
+        let dt = (now - self.last_frame).as_secs_f32().clamp(0.001, 0.1);
+        self.last_frame = now;
+        self.listen(dt);
+
+        let quiet = self.audio.silent_for > QUIET_AFTER && self.settings.fade_when_quiet;
+        self.lit = approach(self.lit, if quiet { 0.0 } else { 1.0 }, dt, 0.12, 1.2);
+        let awake = self.settings.keep_awake && self.audio.silent_for < 300.0;
+        if awake != self.awake_requested {
+            platform::keep_awake(awake);
+            self.awake_requested = awake;
+        }
+
+        let pointer_active = now - self.last_pointer < CURSOR_HIDES_AFTER;
+        if !pointer_active && !self.menu_open {
+            self.show_cursor(false);
+        }
+        let needs_ui = pointer_active || self.menu_open || now < self.name_until || self.hint().is_some();
+        let dark = self.lit < 0.004;
+        if !self.settings.pause_when_covered || self.minimized {
+            self.covered = false;
+        } else if self.covered || now >= self.covered_until {
+            self.covered_until = now + COVERED_CHECK;
+            self.covered = platform::covered(&self.window);
+        }
+        self.schedule(now, self.covered || dark && !needs_ui);
+        if self.minimized || self.covered || (dark && !needs_ui && self.lit == 0.0) {
+            return false;
+        }
+        if dark {
+            // Draw one last, fully black frame before going to sleep.
+            self.lit = 0.0;
+        }
+
+        let shuffle = self.settings.shuffle_seconds as u64;
+        if shuffle > 0 && !dark {
+            let waited = (now - self.last_shuffle).as_secs();
+            if waited > shuffle + 5 || (waited >= shuffle && self.audio.on_beat) {
+                let scene = self.stage.random_other();
+                self.go_to(scene);
+            }
+        }
+        self.draw(dt, needs_ui)
+    }
+
+    fn schedule(&mut self, now: Instant, asleep: bool) {
+        if asleep || self.minimized {
+            self.next_frame = now + DARK_CHECK;
+            return;
+        }
+        if now >= self.refresh_until {
+            self.refresh_until = now + REFRESH_CHECK;
+            self.refresh = self
+                .window
+                .current_monitor()
+                .and_then(|m| m.refresh_rate_millihertz())
+                .map_or(60.0, |mhz| mhz as f32 / 1000.0);
+        }
+        self.next_frame = match self.settings.quality.fps_limit() {
+            // Vsync already paces us; a timer on top would only cause stutter.
+            None => now,
+            Some(limit) if self.refresh < limit * 1.15 => now,
+            Some(limit) => {
+                let step = Duration::from_secs_f32(1.0 / limit);
+                // Keep to a steady grid unless we have fallen behind.
+                if self.next_frame + step > now { self.next_frame + step } else { now + step }
+            }
+        };
+    }
+
+    /// The message for the middle of the screen, if there is something to say.
+    fn hint(&mut self) -> Option<String> {
+        let Feed::Live(shared) = &self.feed else { return None };
+        let status = shared.status();
+        let now = Instant::now();
+        if status.text != self.status {
+            self.status.clone_from(&status.text);
+            self.hint_until = now + HINT_SHOWS_FOR;
+            self.heard_anything = false;
+        }
+        let looked_at = now < self.hint_until || now - self.last_pointer < CURSOR_HIDES_AFTER;
+        if status.text.is_empty() || !looked_at || (status.listening && self.heard_anything) {
+            return None;
+        }
+        Some(if status.listening { format!("{}\nPlay something, or right-click for options", status.text) } else { status.text })
+    }
+
+    fn draw(&mut self, dt: f32, needs_ui: bool) -> bool {
+        use wgpu::CurrentSurfaceTexture as Next;
+        let surface_texture = match self.surface.get_current_texture() {
+            Next::Success(t) | Next::Suboptimal(t) => t,
+            Next::Outdated | Next::Lost => {
+                self.surface.configure(&self.gpu.device, &self.config);
+                return false;
+            }
+            Next::Timeout | Next::Occluded | Next::Validation => {
+                self.next_frame = Instant::now() + DARK_CHECK;
+                return false;
+            }
+        };
+        let view = surface_texture.texture.create_view(&Default::default());
+        let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
+        let size = [self.config.width as f32, self.config.height as f32];
+        let brightness = self.settings.brightness * self.lit;
+        let (frame, strokes) = self.stage.frame(&self.audio, size, dt, brightness);
+        let lines = self.settings.quality.lines();
+        self.renderer.draw(&self.gpu, &mut encoder, &view, &frame, strokes, &self.audio, lines);
+
+        // Input still has to reach egui while nothing of it is on screen.
+        let run_ui = needs_ui || self.ui_visible || !self.egui.egui_input().events.is_empty();
+        let actions = if run_ui { self.draw_ui(&mut encoder, &view) } else { Vec::new() };
+        self.gpu.queue.submit([encoder.finish()]);
+        self.window.pre_present_notify();
+        self.gpu.queue.present(surface_texture);
+
+        let mut quit = false;
+        for action in actions {
+            match action {
+                Action::Go(scene) => self.go_to(scene),
+                Action::Fullscreen => self.toggle_fullscreen(),
+                Action::Quit => quit = true,
+            }
+        }
+        quit
+    }
+
+    fn draw_ui(&mut self, encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView) -> Vec<Action> {
+        let input = self.egui.take_egui_input(&self.window);
+        let context = self.egui.egui_ctx().clone();
+        let before = self.settings.clone();
+        let hint = self.hint();
+        let name_left = self.name_until.saturating_duration_since(Instant::now()).as_secs_f32();
+        let can_drag = !self.settings.fullscreen && self.edge_under_pointer().is_none();
+        let available = match &self.feed {
+            Feed::Live(shared) if self.menu_open => Some(shared.available()),
+            _ => None,
+        };
+        let mut actions = Vec::new();
+        let mut drag = false;
+        let mut menu_open = false;
+        let (settings, starts_with_system, scene) =
+            (&mut self.settings, &mut self.starts_with_system, self.stage.scene);
+
+        let output = context.run_ui(input, |ui| {
+            let area = ui.max_rect();
+            let whole = ui.interact(area, ui.scope_id().with("picture"), Sense::click_and_drag());
+            if whole.double_clicked() {
+                actions.push(Action::Fullscreen);
+            }
+            drag |= can_drag && whole.drag_started_by(egui::PointerButton::Primary);
+            menu_open = whole
+                .context_menu(|ui| menu(ui, settings, starts_with_system, available.as_ref(), scene, &mut actions))
+                .is_some();
+
+            let painter = ui.painter();
+            if let Some(hint) = &hint {
+                let gray = Color32::from_gray(150);
+                let mut text = egui::text::LayoutJob::simple(hint.clone(), FontId::proportional(18.0), gray, area.width() * 0.9);
+                text.halign = egui::Align::Center;
+                let text = painter.layout_job(text);
+                painter.galley(area.center() - egui::vec2(0.0, text.size().y * 0.5), text, gray);
+            }
+            if name_left > 0.0 {
+                let alpha = (name_left * 2.0).min(1.0);
+                let at = area.left_bottom() + egui::vec2(20.0, -18.0);
+                let font = FontId::proportional(22.0);
+                painter.text(at + egui::vec2(1.0, 1.5), Align2::LEFT_BOTTOM, scene.name(), font.clone(), Color32::BLACK.gamma_multiply(alpha));
+                painter.text(at, Align2::LEFT_BOTTOM, scene.name(), font, Color32::WHITE.gamma_multiply(alpha));
+            }
+        });
+        self.menu_open = menu_open;
+        if let Feed::Live(shared) = &self.feed {
+            shared.keep_listing(menu_open);
+        }
+        if self.settings != before {
+            self.apply(&before);
+        }
+        if drag {
+            let _ = self.window.drag_window();
+            self.release_pointer();
+        }
+
+        if self.edge_under_pointer().is_none() {
+            self.egui.handle_platform_output(&self.window, output.platform_output);
+        }
+        let jobs = context.tessellate(output.shapes, output.pixels_per_point);
+        self.ui_visible = !jobs.is_empty();
+        let screen = egui_wgpu::ScreenDescriptor {
+            size_in_pixels: [self.config.width, self.config.height],
+            pixels_per_point: output.pixels_per_point,
+        };
+        let mut textures = output.textures_delta;
+        for (id, deltas) in &textures.set {
+            for delta in deltas {
+                self.egui_renderer.update_texture(&self.gpu.device, &self.gpu.queue, *id, delta);
+            }
+        }
+        self.egui_renderer.update_buffers(&self.gpu.device, &self.gpu.queue, encoder, &jobs, &screen);
+        let mut pass = encoder
+            .begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("menu"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                })],
+                ..Default::default()
+            })
+            .forget_lifetime();
+        self.egui_renderer.render(&mut pass, &jobs, &screen);
+        drop(pass);
+        for id in &textures.free {
+            self.egui_renderer.free_texture(id);
+        }
+        textures.clear();
+        actions
+    }
+
+    /// Carries out settings changed in the menu.
+    fn apply(&mut self, before: &Settings) {
+        if self.settings.source != before.source
+            && let Feed::Live(shared) = &self.feed
+        {
+            shared.listen_to(self.settings.source.clone());
+        }
+        if self.settings.always_on_top != before.always_on_top {
+            self.window.set_window_level(level(self.settings.always_on_top));
+        }
+        if self.settings.title_bar != before.title_bar {
+            self.window.set_decorations(self.settings.title_bar);
+        }
+        if self.settings.shuffle_seconds != before.shuffle_seconds {
+            self.last_shuffle = Instant::now();
+        }
+        self.settings.save();
+    }
+}
+
+fn source_menu(ui: &mut egui::Ui, source: &mut Source, available: &Available) {
+    ui.set_min_width(230.0);
+    ui.set_max_width(380.0);
+    egui::ScrollArea::vertical().max_height((ui.ctx().content_rect().height() - 40.0).max(80.0)).show(ui, |ui| {
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+        ui.selectable_value(source, Source::Everything, "Everything you hear");
+        if !available.ready {
+            ui.weak("Looking for apps and devices…");
+            return;
+        }
+        let (is_app, is_output, is_input) = (
+            matches!(source, Source::App { .. }),
+            matches!(source, Source::Output(_)),
+            matches!(source, Source::Input(_)),
+        );
+        // Keep the current choice in view even when it is closed or unplugged.
+        let mut group = |ui: &mut egui::Ui, title: &str, mut listed: Vec<Source>, belongs: bool, gone: &str| {
+            let absent = belongs && !listed.contains(source);
+            if absent {
+                listed.push(source.clone());
+            }
+            if listed.is_empty() {
+                return;
+            }
+            ui.add_space(6.0);
+            ui.weak(title);
+            for (i, item) in listed.iter().enumerate() {
+                let label = if absent && i + 1 == listed.len() { format!("{} ({gone})", item.name()) } else { item.name().to_string() };
+                ui.selectable_value(source, item.clone(), label);
+            }
+        };
+        let apps = available.apps.iter().map(|a| Source::App { exe: a.exe.clone(), name: a.name.clone() }).collect();
+        group(ui, "Only this app", apps, is_app, "closed or silent");
+        group(ui, "Output device", available.outputs.iter().cloned().map(Source::Output).collect(), is_output, "not connected");
+        group(ui, "Microphone or other input", available.inputs.iter().cloned().map(Source::Input).collect(), is_input, "not connected");
+    });
+}
+
+fn menu(
+    ui: &mut egui::Ui,
+    settings: &mut Settings,
+    starts_with_system: &mut bool,
+    available: Option<&Available>,
+    now: Scene,
+    actions: &mut Vec<Action>,
+) {
+    ui.set_min_width(190.0);
+    if let Some(available) = available {
+        ui.menu_button("Listen to", |ui| source_menu(ui, &mut settings.source, available));
+        ui.separator();
+    }
+    for (group, scenes) in GROUPS {
+        if let [only] = scenes {
+            if ui.selectable_label(*only == now, group).clicked() {
+                actions.push(Action::Go(*only));
+            }
+            continue;
+        }
+        ui.menu_button(group, |ui| {
+            for &scene in scenes {
+                if ui.selectable_label(scene == now, scene.name()).clicked() {
+                    actions.push(Action::Go(scene));
+                }
+            }
+        });
+    }
+    ui.menu_button("Change scene by itself", |ui| {
+        for (seconds, label) in SHUFFLE {
+            ui.selectable_value(&mut settings.shuffle_seconds, seconds, label);
+        }
+    });
+    ui.separator();
+    if ui.button("Full screen").on_hover_text("F11 or double-click").clicked() {
+        actions.push(Action::Fullscreen);
+        ui.close();
+    }
+    ui.checkbox(&mut settings.always_on_top, "Always on top");
+    ui.checkbox(&mut settings.title_bar, "Title bar");
+    ui.checkbox(&mut settings.fade_when_quiet, "Fade to black when quiet");
+    if cfg!(windows) {
+        ui.checkbox(&mut settings.pause_when_covered, "Pause when covered")
+            .on_hover_text("Turn this off if you record or share this window while it is behind others");
+    }
+    ui.checkbox(&mut settings.keep_awake, "Keep the display awake");
+    if cfg!(windows) {
+        let mut on = *starts_with_system;
+        if ui.checkbox(&mut on, "Start with Windows").changed() {
+            match platform::set_starts_with_system(on) {
+                Ok(()) => *starts_with_system = on,
+                Err(e) => log::warn!("could not change start with Windows: {e}"),
+            }
+        }
+    }
+    ui.menu_button("Quality", |ui| {
+        for (quality, label) in Quality::ALL {
+            ui.selectable_value(&mut settings.quality, quality, label);
+        }
+    });
+    ui.horizontal(|ui| {
+        ui.label("Brightness");
+        ui.add(egui::Slider::new(&mut settings.brightness, 0.1..=1.0).show_value(false));
+    });
+    ui.separator();
+    if ui.button("Quit").clicked() {
+        actions.push(Action::Quit);
+    }
+}

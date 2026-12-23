@@ -1,0 +1,150 @@
+//! Choices remembered between runs, stored as JSON in the user's config folder.
+
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+use crate::audio::Source;
+use crate::scenes::Scene;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub enum Quality {
+    Saver,
+    Balanced,
+    Best,
+}
+
+impl Quality {
+    pub const ALL: [(Quality, &str); 3] = [
+        (Quality::Saver, "Power saver (30 fps)"),
+        (Quality::Balanced, "Balanced (60 fps)"),
+        (Quality::Best, "Best (display rate)"),
+    ];
+
+    pub fn fps_limit(self) -> Option<f32> {
+        match self {
+            Quality::Saver => Some(30.0),
+            Quality::Balanced => Some(60.0),
+            Quality::Best => None,
+        }
+    }
+
+    /// Rows the moving picture is computed at.
+    pub fn lines(self) -> u32 {
+        match self {
+            Quality::Saver => 540,
+            Quality::Balanced => 1080,
+            Quality::Best => 2160,
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub source: Source,
+    #[serde(deserialize_with = "known_scene")]
+    pub scene: Scene,
+    /// Seconds between automatic scene changes; 0 stays on one scene.
+    pub shuffle_seconds: u32,
+    pub quality: Quality,
+    pub brightness: f32,
+    pub fade_when_quiet: bool,
+    /// Stop drawing while other windows hide all of the picture.
+    pub pause_when_covered: bool,
+    pub keep_awake: bool,
+    pub always_on_top: bool,
+    pub title_bar: bool,
+    pub fullscreen: bool,
+    pub position: Option<[i32; 2]>,
+    pub size: [u32; 2],
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            source: Source::Everything,
+            scene: Scene::Equalizer,
+            shuffle_seconds: 0,
+            quality: Quality::Balanced,
+            brightness: 1.0,
+            fade_when_quiet: true,
+            pause_when_covered: true,
+            keep_awake: false,
+            always_on_top: false,
+            title_bar: true,
+            fullscreen: false,
+            position: None,
+            size: [960, 540],
+        }
+    }
+}
+
+/// A scene this version does not have, for example after a rename, must not cost the other settings.
+fn known_scene<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Scene, D::Error> {
+    let value = serde_json::Value::deserialize(from)?;
+    Ok(serde_json::from_value(value).unwrap_or(Settings::default().scene))
+}
+
+pub fn folder() -> Option<PathBuf> {
+    let base = if cfg!(windows) {
+        std::env::var_os("APPDATA").map(PathBuf::from)
+    } else {
+        std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+    };
+    base.map(|b| b.join("Stipple"))
+}
+
+impl Settings {
+    pub fn load() -> Self {
+        let Some(path) = folder().map(|f| f.join("settings.json")) else { return Self::default() };
+        let Ok(text) = std::fs::read_to_string(&path) else { return Self::default() };
+        let mut settings: Settings = serde_json::from_str(&text).unwrap_or_else(|e| {
+            log::warn!("ignoring {}: {e}", path.display());
+            Self::default()
+        });
+        settings.size = settings.size.map(|s| s.clamp(160, 16_384));
+        settings.brightness = settings.brightness.clamp(0.1, 1.0);
+        settings
+    }
+
+    pub fn save(&self) {
+        let Some(folder) = folder() else { return };
+        let result = std::fs::create_dir_all(&folder)
+            .and_then(|()| std::fs::write(folder.join("settings.json"), serde_json::to_string_pretty(self).unwrap()));
+        if let Err(e) = result {
+            log::warn!("could not save settings: {e}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_fields_use_defaults() {
+        let s: Settings = serde_json::from_str(r#"{"scene":"Loops"}"#).unwrap();
+        assert_eq!(s, Settings { scene: Scene::Loops, ..Settings::default() });
+    }
+
+    #[test]
+    fn an_unknown_scene_keeps_the_other_settings() {
+        let s: Settings = serde_json::from_str(r#"{"scene":"Gone","brightness":0.5}"#).unwrap();
+        assert_eq!(s, Settings { brightness: 0.5, ..Settings::default() });
+    }
+
+    #[test]
+    fn the_source_survives_saving() {
+        for source in [
+            Source::Everything,
+            Source::Input(crate::audio::Device { id: "wasapi:{0.0.1}".into(), name: "Microphone".into() }),
+            Source::App { exe: "Spotify.exe".into(), name: "Spotify".into() },
+        ] {
+            let s = Settings { source, ..Settings::default() };
+            assert_eq!(serde_json::from_str::<Settings>(&serde_json::to_string(&s).unwrap()).unwrap(), s);
+        }
+    }
+}

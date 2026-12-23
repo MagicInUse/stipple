@@ -1,0 +1,181 @@
+//! The few things that need the operating system directly.
+
+/// Left, top, right, bottom.
+#[cfg(any(windows, test))]
+type Rect = [i32; 4];
+
+/// Cuts `cover` out of every rectangle in `parts`.
+#[cfg(any(windows, test))]
+fn cut(parts: &mut Vec<Rect>, cover: Rect) {
+    let [cl, ct, cr, cb] = cover;
+    *parts = parts
+        .iter()
+        .flat_map(|&[l, t, r, b]| {
+            let (top, bottom) = (ct.clamp(t, b), cb.clamp(t, b));
+            [[l, t, r, top], [l, bottom, r, b], [l, top, cl.clamp(l, r), bottom], [cr.clamp(l, r), top, r, bottom]]
+        })
+        .filter(|&[l, t, r, b]| l < r && t < b)
+        .collect();
+}
+
+#[cfg(windows)]
+mod imp {
+    use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
+    use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
+    use windows_sys::Win32::Graphics::Gdi::{ClientToScreen, CreateRectRgn, DeleteObject, GetWindowRgn, RGN_ERROR};
+    use windows_sys::Win32::System::Power::{
+        ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GW_HWNDPREV, GWL_EXSTYLE, GetClientRect, GetLayeredWindowAttributes, GetWindow, GetWindowLongW, IsIconic,
+        IsWindowVisible, LWA_ALPHA, MB_ICONERROR, MB_OK, MessageBoxW, WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP,
+        WS_EX_TRANSPARENT,
+    };
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use winreg::RegKey;
+    use winreg::enums::HKEY_CURRENT_USER;
+
+    const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+    const RUN_NAME: &str = "Stipple";
+
+    pub fn keep_awake(on: bool) {
+        let flags = if on { ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED } else { ES_CONTINUOUS };
+        unsafe { SetThreadExecutionState(flags) };
+    }
+
+    pub fn starts_with_system() -> bool {
+        RegKey::predef(HKEY_CURRENT_USER)
+            .open_subkey(RUN_KEY)
+            .and_then(|k| k.get_value::<String, _>(RUN_NAME))
+            .is_ok()
+    }
+
+    pub fn set_starts_with_system(on: bool) -> std::io::Result<()> {
+        let (key, _) = RegKey::predef(HKEY_CURRENT_USER).create_subkey(RUN_KEY)?;
+        if on {
+            key.set_value(RUN_NAME, &format!("\"{}\"", std::env::current_exe()?.display()))
+        } else {
+            key.delete_value(RUN_NAME)
+        }
+    }
+
+    /// True when other windows hide all of the picture, or it is on another virtual desktop.
+    pub fn covered(window: &winit::window::Window) -> bool {
+        let Ok(handle) = window.window_handle() else { return false };
+        let RawWindowHandle::Win32(handle) = handle.as_raw() else { return false };
+        let own = handle.hwnd.get() as HWND;
+        if cloaked(own) {
+            return true;
+        }
+        let mut client = RECT::default();
+        let mut corner = POINT::default();
+        if unsafe { GetClientRect(own, &mut client) == 0 || ClientToScreen(own, &mut corner) == 0 } {
+            return false;
+        }
+        let mut visible = vec![[corner.x, corner.y, corner.x + client.right, corner.y + client.bottom]];
+        // Walk the windows in front of ours. The limit is in case they are reordered meanwhile.
+        let mut above = own;
+        for _ in 0..1000 {
+            above = unsafe { GetWindow(above, GW_HWNDPREV) };
+            if above.is_null() {
+                break;
+            }
+            if let Some(r) = opaque_area(above) {
+                super::cut(&mut visible, r);
+                if visible.is_empty() {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Hidden by the system although it counts as visible, as on another virtual desktop.
+    fn cloaked(window: HWND) -> bool {
+        let mut cloaked = 0u32;
+        let result = unsafe { DwmGetWindowAttribute(window, DWMWA_CLOAKED as u32, (&raw mut cloaked).cast(), 4) };
+        result == 0 && cloaked != 0
+    }
+
+    /// The area a window hides, or None if one could see through it. When unsure it is None:
+    /// drawing for nothing is better than a picture that stands still.
+    fn opaque_area(window: HWND) -> Option<super::Rect> {
+        unsafe {
+            if IsWindowVisible(window) == 0 || IsIconic(window) != 0 || cloaked(window) {
+                return None;
+            }
+            let style = GetWindowLongW(window, GWL_EXSTYLE) as u32;
+            if style & (WS_EX_TRANSPARENT | WS_EX_NOREDIRECTIONBITMAP) != 0 {
+                return None;
+            }
+            if style & WS_EX_LAYERED != 0 {
+                let (mut alpha, mut flags) = (0, 0);
+                let known = GetLayeredWindowAttributes(window, std::ptr::null_mut(), &mut alpha, &mut flags) != 0;
+                if !known || flags != LWA_ALPHA || alpha != 255 {
+                    return None;
+                }
+            }
+            let region = CreateRectRgn(0, 0, 0, 0);
+            let shaped = GetWindowRgn(window, region) != RGN_ERROR;
+            DeleteObject(region);
+            if shaped {
+                return None;
+            }
+            // Unlike GetWindowRect this leaves out the invisible resize borders.
+            let mut r = RECT::default();
+            let size = size_of::<RECT>() as u32;
+            let result = DwmGetWindowAttribute(window, DWMWA_EXTENDED_FRAME_BOUNDS as u32, (&raw mut r).cast(), size);
+            (result == 0).then_some([r.left, r.top, r.right, r.bottom])
+        }
+    }
+
+    pub fn show_error(text: &str) {
+        let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+        let (text, title) = (wide(text), wide("Stipple"));
+        unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR) };
+    }
+}
+
+#[cfg(not(windows))]
+mod imp {
+    pub fn keep_awake(_on: bool) {}
+
+    pub fn starts_with_system() -> bool {
+        false
+    }
+
+    pub fn set_starts_with_system(_on: bool) -> std::io::Result<()> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+
+    pub fn covered(_window: &winit::window::Window) -> bool {
+        false
+    }
+
+    pub fn show_error(text: &str) {
+        eprintln!("{text}");
+    }
+}
+
+pub use imp::*;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn left(covers: &[Rect]) -> i32 {
+        let mut parts = vec![[0, 0, 100, 100]];
+        for &c in covers {
+            cut(&mut parts, c);
+        }
+        parts.iter().map(|[l, t, r, b]| (r - l) * (b - t)).sum()
+    }
+
+    #[test]
+    fn covering_windows_add_up() {
+        assert_eq!(left(&[[200, 0, 300, 100]]), 10_000);
+        assert_eq!(left(&[[25, 25, 75, 75]]), 7_500);
+        assert_eq!(left(&[[-10, -10, 60, 110], [50, -10, 110, 110]]), 0);
+        assert_eq!(left(&[[0, 0, 100, 99], [0, 0, 99, 100]]), 1);
+    }
+}
