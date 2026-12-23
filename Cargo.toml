@@ -1,6 +1,6 @@
 [package]
 name = "stipple"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 description = "An always-on music visualizer that listens to whatever your computer is playing"
 license = "MIT"
@@ -12,11 +12,15 @@ bytemuck = { version = "1.25", features = ["derive"] }
 egui = { version = "0.38", default-features = false, features = ["default_fonts"] }
 egui-winit = { version = "0.38", default-features = false, features = ["x11"] }
 egui-wgpu = { version = "0.38", default-features = false }
+flate2 = "1"
 log = "0.4"
 pollster = "1"
+ring = "0.17"
 rustfft = "6.4"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "platform-verifier"] }
 wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "wgsl", "vulkan", "dx12"] }
 winit = { version = "0.30", default-features = false, features = ["rwh_06", "x11"] }
 
@@ -33,6 +37,7 @@ windows-sys = { version = "0.61", features = [
 ] }
 wasapi = "0.28"
 winreg = "0.56"
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 
 # Linux talks to the sound server itself: cpal can neither follow what plays nor a single app there.
 [target.'cfg(not(target_os = "linux"))'.dependencies]
@@ -42,6 +47,7 @@ cpal = "0.18"
 libloading = "0.8"
 png = "0.18"
 pulseaudio = "0.3"
+tar = { version = "0.4", default-features = false }
 wgpu = { version = "30", default-features = false, features = ["gles"] }
 x11rb = { version = "0.13", features = ["shape"] }
 zbus = { version = "6", default-features = false, features = ["default-rt"] }

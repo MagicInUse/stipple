@@ -1,0 +1,2 @@
+# These have to run in Git Bash on Windows too.
+*.sh text eol=lf

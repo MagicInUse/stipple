@@ -17,6 +17,7 @@ use crate::gpu::{self, Gpu, Renderer};
 use crate::platform;
 use crate::scenes::{GROUPS, Scene, Stage};
 use crate::settings::{Quality, Settings};
+use crate::update::{self, News, Updater};
 
 /// Silence this long starts the fade to black.
 const QUIET_AFTER: f32 = 6.0;
@@ -30,18 +31,23 @@ const CURSOR_HIDES_AFTER: Duration = Duration::from_millis(2500);
 const NAME_SHOWS_FOR: Duration = Duration::from_millis(2200);
 /// Messages in the middle leave after a while, so they don't burn in or keep the screen lit.
 const HINT_SHOWS_FOR: Duration = Duration::from_secs(20);
+const NEWS_SHOWS_FOR: Duration = Duration::from_secs(12);
 const EDGE: f64 = 7.0;
 
 const SHUFFLE: [(u32, &str); 6] =
     [(0, "Off"), (30, "Every 30 seconds"), (60, "Every minute"), (180, "Every 3 minutes"), (600, "Every 10 minutes"), (1800, "Every 30 minutes")];
 
-pub fn run(demo: bool) -> Result<(), String> {
+/// Returns true when Stipple should start again, as the new version.
+pub fn run(demo: bool) -> Result<bool, String> {
     #[cfg(target_os = "linux")]
     crate::linux::check_desktop()?;
     let events = EventLoop::new().map_err(|e| e.to_string())?;
     let mut app = App { demo, screen: None, problem: None };
     events.run_app(&mut app).map_err(|e| e.to_string())?;
-    app.problem.map_or(Ok(()), Err)
+    match app.problem {
+        Some(problem) => Err(problem),
+        None => Ok(app.screen.is_some_and(|s| s.restart)),
+    }
 }
 
 struct App {
@@ -92,12 +98,19 @@ struct Screen {
     covered_until: Instant,
     awake_requested: bool,
     starts_with_system: bool,
+    updater: Option<Updater>,
+    news: Option<News>,
+    /// The news still has to be shown on the picture, which waits until that is lit.
+    news_is_new: bool,
+    news_until: Instant,
+    restart: bool,
 }
 
 /// What the menu asked for, applied once egui is done borrowing.
 enum Action {
     Go(Scene),
     Fullscreen,
+    Restart,
     Quit,
 }
 
@@ -139,6 +152,9 @@ impl ApplicationHandler for App {
             platform::keep_awake(false);
             screen.remember_window();
             screen.settings.save();
+            if let Some(updater) = &screen.updater {
+                updater.settle();
+            }
         }
     }
 }
@@ -252,6 +268,8 @@ impl Screen {
         let seed = std::time::UNIX_EPOCH.elapsed().map_or(1, |d| d.subsec_nanos());
         Ok(Self {
             stage: Stage::new(settings.scene, seed),
+            // The demo is for trying out scenes, which should not replace the program being worked on.
+            updater: if demo { None } else { Updater::start(settings.update_automatically) },
             feed: if demo { Feed::Demo(DemoTrack::new()) } else { Feed::Live(audio::start(settings.source.clone())) },
             settings,
             samples: vec![[0.0; 2]; HISTORY],
@@ -283,6 +301,10 @@ impl Screen {
             covered_until: now,
             awake_requested: false,
             starts_with_system: platform::starts_with_system(),
+            news: None,
+            news_is_new: false,
+            news_until: now,
+            restart: false,
         })
     }
 
@@ -441,11 +463,24 @@ impl Screen {
             self.awake_requested = awake;
         }
 
+        if let Some(updater) = &self.updater {
+            let news = updater.news();
+            if news != self.news {
+                self.news = news;
+                self.news_is_new = true;
+            }
+        }
+        // A dark screen stays dark: the news can wait for the music.
+        if self.news_is_new && self.lit > 0.9 && !self.covered && !self.minimized {
+            self.news_is_new = false;
+            self.news_until = now + NEWS_SHOWS_FOR;
+        }
+
         let pointer_active = now - self.last_pointer < CURSOR_HIDES_AFTER;
         if !pointer_active && !self.menu_open {
             self.show_cursor(false);
         }
-        let needs_ui = pointer_active || self.menu_open || now < self.name_until || self.hint().is_some();
+        let needs_ui = pointer_active || self.menu_open || now < self.name_until || now < self.news_until || self.hint().is_some();
         let dark = self.lit < 0.004;
         if !self.settings.pause_when_covered || self.minimized {
             self.covered = false;
@@ -552,6 +587,10 @@ impl Screen {
             match action {
                 Action::Go(scene) => self.go_to(scene),
                 Action::Fullscreen => self.toggle_fullscreen(),
+                Action::Restart => {
+                    self.restart = true;
+                    quit = true;
+                }
                 Action::Quit => quit = true,
             }
         }
@@ -564,6 +603,9 @@ impl Screen {
         let before = self.settings.clone();
         let hint = self.hint();
         let name_left = self.name_until.saturating_duration_since(Instant::now()).as_secs_f32();
+        let news_left = self.news_until.saturating_duration_since(Instant::now()).as_secs_f32();
+        let news = self.news;
+        let can_update = self.updater.is_some();
         let can_drag = !self.settings.fullscreen && self.edge_under_pointer().is_none();
         let available = match &self.feed {
             Feed::Live(shared) if self.menu_open => Some(shared.available()),
@@ -583,10 +625,27 @@ impl Screen {
             }
             drag |= can_drag && whole.drag_started_by(egui::PointerButton::Primary);
             menu_open = whole
-                .context_menu(|ui| menu(ui, settings, starts_with_system, available.as_ref(), scene, &mut actions))
+                .context_menu(|ui| {
+                    if let Some(news) = news {
+                        news_item(ui, news, &mut actions);
+                        ui.separator();
+                    }
+                    menu(ui, settings, starts_with_system, available.as_ref(), scene, can_update, &mut actions);
+                })
                 .is_some();
 
             let painter = ui.painter();
+            if let Some(news) = news.filter(|_| news_left > 0.0) {
+                let text = match news {
+                    News::Installed(version) => format!("Stipple {version} is ready. Right-click to restart."),
+                    News::Available(version) => format!("Stipple {version} is out. Right-click to get it."),
+                };
+                let alpha = (news_left * 2.0).min(1.0);
+                let at = area.left_top() + egui::vec2(20.0, 18.0);
+                let font = FontId::proportional(16.0);
+                painter.text(at + egui::vec2(1.0, 1.5), Align2::LEFT_TOP, &text, font.clone(), Color32::BLACK.gamma_multiply(alpha));
+                painter.text(at, Align2::LEFT_TOP, &text, font, Color32::WHITE.gamma_multiply(alpha));
+            }
             if let Some(hint) = &hint {
                 let gray = Color32::from_gray(150);
                 let mut text = egui::text::LayoutJob::simple(hint.clone(), FontId::proportional(18.0), gray, area.width() * 0.9);
@@ -664,6 +723,11 @@ impl Screen {
         if self.settings.title_bar != before.title_bar {
             self.window.set_decorations(self.settings.title_bar);
         }
+        if self.settings.update_automatically != before.update_automatically
+            && let Some(updater) = &self.updater
+        {
+            updater.turn(self.settings.update_automatically);
+        }
         if self.settings.shuffle_seconds != before.shuffle_seconds {
             self.last_shuffle = Instant::now();
         }
@@ -709,12 +773,29 @@ fn source_menu(ui: &mut egui::Ui, source: &mut Source, available: &Available) {
     });
 }
 
+fn news_item(ui: &mut egui::Ui, news: News, actions: &mut Vec<Action>) {
+    match news {
+        News::Installed(version) => {
+            if ui.button(format!("Restart as Stipple {version}")).on_hover_text("The new version is in place and starts next time").clicked() {
+                actions.push(Action::Restart);
+            }
+        }
+        News::Available(version) => {
+            if ui.button(format!("Get Stipple {version}…")).on_hover_text("Opens the download page: Stipple can't replace itself here").clicked() {
+                update::open_page();
+                ui.close();
+            }
+        }
+    }
+}
+
 fn menu(
     ui: &mut egui::Ui,
     settings: &mut Settings,
     starts_with_system: &mut bool,
     available: Option<&Available>,
     now: Scene,
+    can_update: bool,
     actions: &mut Vec<Action>,
 ) {
     ui.set_min_width(190.0);
@@ -764,6 +845,10 @@ fn menu(
                 Err(e) => log::warn!("could not change starting at login: {e}"),
             }
         }
+    }
+    if can_update {
+        ui.checkbox(&mut settings.update_automatically, "Update automatically")
+            .on_hover_text("Looks on GitHub once a day. Turned off, Stipple never goes online");
     }
     ui.menu_button("Quality", |ui| {
         for (quality, label) in Quality::ALL {
