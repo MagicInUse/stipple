@@ -1,5 +1,25 @@
 //! The few things that need the operating system directly.
 
+/// Shows a web page in the browser, or a folder.
+pub fn open(target: &std::ffi::OsStr) {
+    let program = if cfg!(windows) { "explorer" } else { "xdg-open" };
+    if let Err(e) = std::process::Command::new(program).arg(target).spawn() {
+        log::warn!("could not open a page or folder: {e}");
+    }
+}
+
+/// Starting at login needs the full path of the program, which is wrong once its folder has moved.
+/// A path that still leads to a program may be another copy of Stipple, so that one stays.
+pub fn follow_move() -> std::io::Result<()> {
+    match login_program() {
+        Some(program) if !program.exists() => {
+            log::info!("Stipple has moved, so starting at login has to follow");
+            set_starts_with_system(true)
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Left, top, right, bottom.
 #[cfg(any(windows, target_os = "linux", test))]
 pub type Rect = [i32; 4];
@@ -44,10 +64,14 @@ mod imp {
     }
 
     pub fn starts_with_system() -> bool {
-        RegKey::predef(HKEY_CURRENT_USER)
-            .open_subkey(RUN_KEY)
-            .and_then(|k| k.get_value::<String, _>(RUN_NAME))
-            .is_ok()
+        login_program().is_some()
+    }
+
+    /// The program that starts at login, if that is turned on.
+    pub fn login_program() -> Option<std::path::PathBuf> {
+        let key = RegKey::predef(HKEY_CURRENT_USER).open_subkey(RUN_KEY).ok()?;
+        let command: String = key.get_value(RUN_NAME).ok()?;
+        Some(command.trim_matches('"').into())
     }
 
     pub fn set_starts_with_system(on: bool) -> std::io::Result<()> {
@@ -151,6 +175,10 @@ mod imp {
 
     pub fn starts_with_system() -> bool {
         false
+    }
+
+    pub fn login_program() -> Option<std::path::PathBuf> {
+        None
     }
 
     pub fn set_starts_with_system(_on: bool) -> std::io::Result<()> {

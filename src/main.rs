@@ -20,7 +20,8 @@ mod update;
 use std::io::Write;
 use std::sync::Mutex;
 
-/// Writes to stipple.log in the config folder, started afresh on every run.
+/// Writes to stipple.log in the config folder. The log of the run before stays next to it, because
+/// after a crash people start Stipple again before they look for the log.
 struct Log(Mutex<Option<std::fs::File>>);
 
 impl log::Log for Log {
@@ -63,6 +64,7 @@ fn main() {
 
     let file = settings::folder().and_then(|f| {
         std::fs::create_dir_all(&f).ok()?;
+        let _ = std::fs::rename(f.join("stipple.log"), f.join("stipple.previous.log"));
         std::fs::File::create(f.join("stipple.log")).ok()
     });
     let _ = log::set_boxed_logger(Box::new(Log(Mutex::new(file))));
@@ -72,6 +74,10 @@ fn main() {
         log::error!("{info}");
         platform::show_error(&format!("Stipple ran into a problem and has to close.\n\n{info}"));
     }));
+
+    if let Err(e) = platform::follow_move() {
+        log::warn!("could not correct starting at login: {e}");
+    }
 
     match app::run(args.iter().any(|a| a == "--demo")) {
         Ok(false) => {}
@@ -83,7 +89,7 @@ fn main() {
         }
         Err(problem) => {
             log::error!("{problem}");
-            platform::show_error(&format!("Stipple could not start.\n\n{problem}"));
+            platform::show_error(&problem);
             std::process::exit(1);
         }
     }

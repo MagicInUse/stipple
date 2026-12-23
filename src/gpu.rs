@@ -1,5 +1,8 @@
 //! Draws a scene with wgpu. Used both by the window and by the offline renderer.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use bytemuck::{Pod, Zeroable};
 
 use crate::analysis::{Analysis, N};
@@ -34,6 +37,9 @@ pub struct Gpu {
     pub queue: wgpu::Queue,
     /// The processor does all the drawing, so go easy on it.
     pub software: bool,
+    /// What it draws with, to go back to after a loss.
+    pub backend: wgpu::Backends,
+    lost: Arc<AtomicBool>,
 }
 
 pub struct Renderer {
@@ -85,6 +91,15 @@ pub fn instance(backends: wgpu::Backends, display: Option<winit::event_loop::Own
 }
 
 impl Gpu {
+    /// The driver restarted, was updated or gave up, so nothing made with this device works anymore.
+    pub fn is_lost(&self) -> bool {
+        self.lost.load(Ordering::Acquire)
+    }
+
+    pub fn give_up(&self) {
+        self.lost.store(true, Ordering::Release);
+    }
+
     pub fn new(instance: &wgpu::Instance, surface: Option<&wgpu::Surface>) -> Result<(Self, wgpu::Adapter), String> {
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             // This runs all day, so prefer the frugal GPU where there are two.
@@ -111,8 +126,23 @@ impl Gpu {
             ..Default::default()
         }))
         .map_err(|e| format!("could not start the graphics device: {e}"))?;
-        let software = adapter.get_info().device_type == wgpu::DeviceType::Cpu;
-        Ok((Self { device, queue, software }, adapter))
+        let lost = Arc::new(AtomicBool::new(false));
+        device.set_device_lost_callback({
+            let lost = lost.clone();
+            move |_, _| lost.store(true, Ordering::Release)
+        });
+        device.on_uncaptured_error({
+            let lost = lost.clone();
+            // What is made with a lost device is broken too, and says so. Other errors are real ones.
+            Arc::new(move |error| {
+                if !lost.load(Ordering::Acquire) {
+                    panic!("graphics error: {error}");
+                }
+            })
+        });
+        let info = adapter.get_info();
+        let (software, backend) = (info.device_type == wgpu::DeviceType::Cpu, info.backend.into());
+        Ok((Self { device, queue, software, backend, lost }, adapter))
     }
 }
 

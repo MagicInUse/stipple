@@ -4,7 +4,10 @@ fn main() {
         let mut res = winresource::WindowsResource::new();
         res.set_icon("assets/stipple.ico")
             .set("ProductName", "Stipple")
-            .set("FileDescription", "Stipple music visualizer");
+            .set("FileDescription", "Stipple music visualizer")
+            .set("CompanyName", "MagicApps")
+            .set("LegalCopyright", "Copyright (c) 2026 MagicInUse, MIT license")
+            .set("OriginalFilename", "Stipple.exe");
         res.compile().expect("embed the Windows icon and version info");
     }
 }

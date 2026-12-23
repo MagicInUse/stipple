@@ -59,6 +59,8 @@ pub struct Settings {
     /// Look for new versions and install them. Stipple never goes online without a yes, and asks
     /// for as long as there is no answer.
     pub update_automatically: Option<bool>,
+    /// Has seen the warning about scenes that flash.
+    pub knows_flashing: bool,
     pub position: Option<[i32; 2]>,
     pub size: [u32; 2],
 }
@@ -78,6 +80,7 @@ impl Default for Settings {
             title_bar: true,
             fullscreen: false,
             update_automatically: None,
+            knows_flashing: false,
             position: None,
             size: [960, 540],
         }

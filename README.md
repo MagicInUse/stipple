@@ -71,6 +71,11 @@ which the common desktops include.
 If something is missing, start Stipple from a terminal and it says which package to install. On a slim
 system that is often `libxkbcommon-x11` (`libxkbcommon-x11-0` on Ubuntu and Debian).
 
+## Flashing lights
+
+Some scenes, among them Tunnel, Whirlpool and Waveform, can flash quickly with the music. That can trigger
+seizures in people with photosensitive epilepsy. Stipple says so when you first open it.
+
 ## Controls
 
 | To do this | Do this |
@@ -82,7 +87,8 @@ system that is often `libxkbcommon-x11` (`libxkbcommon-x11-0` on Ubuntu and Debi
 | Move the window | Drag the picture |
 
 The menu can also change scenes on a timer, hide the title bar, keep Stipple on top, start it when
-you log in, limit the frame rate and turn updates on or off.
+you log in, limit the frame rate and turn updates on or off. **About Stipple** shows the version and helps you
+report a problem.
 
 ## Choose what it listens to
 
@@ -129,8 +135,19 @@ on virtual screens and in WSL, so reports from other hardware are welcome.
 Settings and a log are in `%APPDATA%\Stipple` on Windows and `~/.config/stipple` on Linux. If the picture is broken or the app closes at
 startup, set the environment variable `STIPPLE_BACKEND` to `dx12` (Windows), `gl` (Linux) or `vulkan` to
 force one way of drawing. If that doesn't help, [open an issue](https://github.com/MagicInUse/stipple/issues) and
-attach `stipple.log`. It describes your graphics card and what went wrong, and leaves out the names of your
-apps and audio devices.
+attach `stipple.log`. If you have started Stipple again since the problem, attach `stipple.previous.log` too, which
+is the log of the run before. They describe your graphics card and what went wrong, and leave out the names of
+your apps and audio devices. **About Stipple** in the menu opens their folder.
+
+If the graphics driver restarts or is updated, the picture stands still for a moment and then carries on.
+
+## Remove it
+
+On Windows, turn off **Start with Windows** in the menu if you use it, quit Stipple and delete its folder. Your
+settings and the logs are in `%APPDATA%\Stipple`, which you can delete as well.
+
+On Linux, run `./install.sh --remove` if you used the installer, or delete the unpacked folder. Your settings and
+the logs are in `~/.config/stipple`.
 
 <details>
 <summary><b>Build it yourself</b></summary>
