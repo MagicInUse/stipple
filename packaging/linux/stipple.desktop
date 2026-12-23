@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Stipple
+Comment=Music visualizer for anything your computer plays
+Exec=stipple
+Icon=stipple
+Terminal=false
+Categories=AudioVideo;Audio;
+Keywords=music;visualizer;spectrum;equalizer;
+StartupWMClass=stipple

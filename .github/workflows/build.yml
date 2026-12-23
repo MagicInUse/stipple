@@ -1,7 +1,7 @@
 name: Build
 
 # Every push is tested and built. Publishing a release with a tag such as v0.2.1 also attaches the
-# download to it.
+# downloads to it.
 on:
   push:
     branches: [main]
@@ -13,14 +13,14 @@ permissions:
   contents: read
 
 jobs:
-  build:
+  windows:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
       - name: Install tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y mingw-w64 libasound2-dev pkg-config
+          sudo apt-get install -y mingw-w64
           rustup toolchain install stable --profile minimal --target x86_64-pc-windows-gnu
           rustup default stable
       - name: The tag matches the version in Cargo.toml
@@ -41,17 +41,44 @@ jobs:
           name: Stipple-windows
           path: dist/Stipple-windows.zip*
 
+  linux:
+    runs-on: ubuntu-24.04
+    # Programs built here run on every distribution with glibc 2.28 (2018) or later.
+    container: almalinux:8
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install tools
+        run: |
+          dnf -y install gcc
+          curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+      - name: Pack the download
+        run: |
+          mkdir -p dist/stipple
+          cp target/release/stipple assets/stipple.png packaging/linux/* dist/stipple/
+          cp LICENSE dist/stipple/LICENSE.txt
+          cp licenses/THIRD-PARTY.txt dist/stipple/THIRD-PARTY-LICENSES.txt
+          cd dist && tar -czf Stipple-linux-x86_64.tar.gz stipple
+          sha256sum Stipple-linux-x86_64.tar.gz | tee Stipple-linux-x86_64.tar.gz.sha256
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Stipple-linux
+          path: dist/Stipple-linux-x86_64.tar.gz*
+
   attach:
     if: github.event_name == 'release'
-    needs: build
+    needs: [windows, linux]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
       - uses: actions/download-artifact@v8
         with:
-          name: Stipple-windows
-      - name: Attach the download to the release
+          pattern: Stipple-*
+          merge-multiple: true
+      - name: Attach the downloads to the release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$GITHUB_REF_NAME" Stipple-windows.zip Stipple-windows.zip.sha256 --repo "$GITHUB_REPOSITORY"
+        run: gh release upload "$GITHUB_REF_NAME" Stipple-* --repo "$GITHUB_REPOSITORY"

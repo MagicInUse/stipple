@@ -1,12 +1,12 @@
 //! The few things that need the operating system directly.
 
 /// Left, top, right, bottom.
-#[cfg(any(windows, test))]
-type Rect = [i32; 4];
+#[cfg(any(windows, target_os = "linux", test))]
+pub type Rect = [i32; 4];
 
 /// Cuts `cover` out of every rectangle in `parts`.
-#[cfg(any(windows, test))]
-fn cut(parts: &mut Vec<Rect>, cover: Rect) {
+#[cfg(any(windows, target_os = "linux", test))]
+pub fn cut(parts: &mut Vec<Rect>, cover: Rect) {
     let [cl, ct, cr, cb] = cover;
     *parts = parts
         .iter()
@@ -129,6 +129,12 @@ mod imp {
         }
     }
 
+    pub fn window_icon() -> Option<winit::window::Icon> {
+        use winit::platform::windows::IconExtWindows;
+        // build.rs embeds the icon as resource 1.
+        winit::window::Icon::from_resource(1, None).ok()
+    }
+
     pub fn show_error(text: &str) {
         let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
         let (text, title) = (wide(text), wide("Stipple"));
@@ -136,7 +142,10 @@ mod imp {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+use crate::linux as imp;
+
+#[cfg(not(any(windows, target_os = "linux")))]
 mod imp {
     pub fn keep_awake(_on: bool) {}
 
@@ -150,6 +159,10 @@ mod imp {
 
     pub fn covered(_window: &winit::window::Window) -> bool {
         false
+    }
+
+    pub fn window_icon() -> Option<winit::window::Icon> {
+        None
     }
 
     pub fn show_error(text: &str) {

@@ -36,6 +36,8 @@ const SHUFFLE: [(u32, &str); 6] =
     [(0, "Off"), (30, "Every 30 seconds"), (60, "Every minute"), (180, "Every 3 minutes"), (600, "Every 10 minutes"), (1800, "Every 30 minutes")];
 
 pub fn run(demo: bool) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    crate::linux::check_desktop()?;
     let events = EventLoop::new().map_err(|e| e.to_string())?;
     let mut app = App { demo, screen: None, problem: None };
     events.run_app(&mut app).map_err(|e| e.to_string())?;
@@ -81,7 +83,7 @@ struct Screen {
     status: String,
     hint_until: Instant,
     minimized: bool,
-    /// Refresh rate of the monitor, and when to ask Windows about it again.
+    /// Refresh rate of the monitor, and when to ask the system about it again.
     refresh: f32,
     refresh_until: Instant,
     /// The last run of the interface drew something, so it has to run again to clear it.
@@ -141,27 +143,24 @@ impl ApplicationHandler for App {
     }
 }
 
-fn window_icon() -> Option<winit::window::Icon> {
-    #[cfg(windows)]
-    {
-        use winit::platform::windows::IconExtWindows;
-        // build.rs embeds the icon as resource 1.
-        winit::window::Icon::from_resource(1, None).ok()
-    }
-    #[cfg(not(windows))]
-    None
-}
-
 fn level(on_top: bool) -> WindowLevel {
     if on_top { WindowLevel::AlwaysOnTop } else { WindowLevel::Normal }
 }
 
 type Graphics = (wgpu::Surface<'static>, wgpu::SurfaceConfiguration, Gpu, Renderer);
 
-fn start_graphics(window: &Arc<Window>, backends: wgpu::Backends) -> Result<Graphics, String> {
-    let instance = gpu::instance(backends);
+fn start_graphics(
+    events: &ActiveEventLoop,
+    window: &Arc<Window>,
+    backends: wgpu::Backends,
+    software: bool,
+) -> Result<Graphics, String> {
+    let instance = gpu::instance(backends, Some(events.owned_display_handle()));
     let surface = instance.create_surface(window.clone()).map_err(|e| e.to_string())?;
     let (gpu, adapter) = Gpu::new(&instance, Some(&surface))?;
+    if gpu.software && !software {
+        return Err("only draws in software".into());
+    }
     let size = window.inner_size();
     let mut config = surface
         .get_default_config(&adapter, size.width.max(1), size.height.max(1))
@@ -189,13 +188,18 @@ impl Screen {
         let settings = Settings::load();
         let mut attributes = Window::default_attributes()
             .with_title("Stipple")
-            .with_window_icon(window_icon())
+            .with_window_icon(platform::window_icon())
             .with_inner_size(PhysicalSize::new(settings.size[0], settings.size[1]))
             .with_min_inner_size(PhysicalSize::new(160, 90))
             .with_decorations(settings.title_bar)
             .with_window_level(level(settings.always_on_top))
             .with_theme(Some(winit::window::Theme::Dark))
             .with_visible(false);
+        #[cfg(target_os = "linux")]
+        {
+            use winit::platform::x11::WindowAttributesExtX11;
+            attributes = attributes.with_name(crate::linux::ID, crate::linux::ID);
+        }
         // Only go back to a spot that is still on a connected monitor.
         let on_a_monitor = |[x, y]: [i32; 2]| {
             events.available_monitors().any(|m| {
@@ -213,8 +217,12 @@ impl Screen {
 
         let mut problems = Vec::new();
         let mut started = None;
-        for backends in gpu::backends() {
-            match start_graphics(&window, backends) {
+        // Linux often has a Vulkan that computes everything on the processor, also where OpenGL
+        // could use the graphics chip. That is only better than nothing.
+        let rounds: &[bool] = if cfg!(target_os = "linux") { &[false, true] } else { &[true] };
+        let tries = rounds.iter().flat_map(|&software| gpu::backends().into_iter().map(move |b| (b, software)));
+        for (backends, software) in tries {
+            match start_graphics(events, &window, backends, software) {
                 Ok(graphics) => {
                     started = Some(graphics);
                     break;
@@ -465,6 +473,10 @@ impl Screen {
         self.draw(dt, needs_ui)
     }
 
+    fn quality(&self) -> Quality {
+        if self.gpu.software { Quality::Saver } else { self.settings.quality }
+    }
+
     fn schedule(&mut self, now: Instant, asleep: bool) {
         if asleep || self.minimized {
             self.next_frame = now + DARK_CHECK;
@@ -478,7 +490,7 @@ impl Screen {
                 .and_then(|m| m.refresh_rate_millihertz())
                 .map_or(60.0, |mhz| mhz as f32 / 1000.0);
         }
-        self.next_frame = match self.settings.quality.fps_limit() {
+        self.next_frame = match self.quality().fps_limit() {
             // Vsync already paces us; a timer on top would only cause stutter.
             None => now,
             Some(limit) if self.refresh < limit * 1.15 => now,
@@ -524,8 +536,8 @@ impl Screen {
         let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
         let size = [self.config.width as f32, self.config.height as f32];
         let brightness = self.settings.brightness * self.lit;
+        let lines = self.quality().lines();
         let (frame, strokes) = self.stage.frame(&self.audio, size, dt, brightness);
-        let lines = self.settings.quality.lines();
         self.renderer.draw(&self.gpu, &mut encoder, &view, &frame, strokes, &self.audio, lines);
 
         // Input still has to reach egui while nothing of it is on screen.
@@ -738,17 +750,18 @@ fn menu(
     ui.checkbox(&mut settings.always_on_top, "Always on top");
     ui.checkbox(&mut settings.title_bar, "Title bar");
     ui.checkbox(&mut settings.fade_when_quiet, "Fade to black when quiet");
-    if cfg!(windows) {
+    if cfg!(any(windows, target_os = "linux")) {
         ui.checkbox(&mut settings.pause_when_covered, "Pause when covered")
             .on_hover_text("Turn this off if you record or share this window while it is behind others");
     }
     ui.checkbox(&mut settings.keep_awake, "Keep the display awake");
-    if cfg!(windows) {
+    if cfg!(any(windows, target_os = "linux")) {
         let mut on = *starts_with_system;
-        if ui.checkbox(&mut on, "Start with Windows").changed() {
+        let label = if cfg!(windows) { "Start with Windows" } else { "Start when I log in" };
+        if ui.checkbox(&mut on, label).changed() {
             match platform::set_starts_with_system(on) {
                 Ok(()) => *starts_with_system = on,
-                Err(e) => log::warn!("could not change start with Windows: {e}"),
+                Err(e) => log::warn!("could not change starting at login: {e}"),
             }
         }
     }

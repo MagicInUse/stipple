@@ -18,7 +18,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         format!("no such scene; pick one of: {}", all().map(|s| s.name()).collect::<Vec<_>>().join(", "))
     })?;
 
-    let (gpu, _) = Gpu::new(&instance(backends()[0]), None)?;
+    let (gpu, _) = Gpu::new(&instance(backends()[0], None), None)?;
     let format = wgpu::TextureFormat::Rgba8Unorm;
     let mut renderer = Renderer::new(&gpu, format);
     let extent = wgpu::Extent3d { width, height, depth_or_array_layers: 1 };
