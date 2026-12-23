@@ -129,15 +129,16 @@ on virtual screens and in WSL, so reports from other hardware are welcome.
 Settings and a log are in `%APPDATA%\Stipple` on Windows and `~/.config/stipple` on Linux. If the picture is broken or the app closes at
 startup, set the environment variable `STIPPLE_BACKEND` to `dx12` (Windows), `gl` (Linux) or `vulkan` to
 force one way of drawing. If that doesn't help, [open an issue](https://github.com/MagicInUse/stipple/issues) and
-attach `stipple.log`. The log can include the names of your audio devices and apps.
+attach `stipple.log`. It describes your graphics card and what went wrong, and leaves out the names of your
+apps and audio devices.
 
 <details>
 <summary><b>Build it yourself</b></summary>
 
-Stipple is written in Rust. Run `cargo build --release` on Windows or Linux.
+Stipple is written in Rust. Run `cargo build --release --locked` on Windows or Linux.
 
 To build the Windows version on Linux, install `mingw-w64`, run `rustup target add x86_64-pc-windows-gnu`, then
-`cargo build --release --target x86_64-pc-windows-gnu`.
+`cargo build --release --locked --target x86_64-pc-windows-gnu`.
 
 `stipple --demo` plays a silent built-in track to the visuals, which helps when working on scenes.
 Each scene is defined in [`src/scenes.rs`](src/scenes.rs) and drawn by

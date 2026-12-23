@@ -9,7 +9,7 @@ use std::sync::Arc;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{ErrorKind, SampleFormat};
 
-use crate::audio::{Available, Device, Shared, Source};
+use crate::audio::{Available, Device, Line, Shared, Source};
 
 /// An open capture. Dropping it stops the sound coming in.
 pub enum Open {
@@ -63,36 +63,40 @@ fn devices(outputs: bool) -> Vec<cpal::Device> {
     found.map(|d| d.collect()).unwrap_or_default()
 }
 
-pub fn open(shared: &Arc<Shared>, source: &Source) -> Result<(Open, f32, String), String> {
+pub fn open(shared: &Arc<Shared>, source: &Source) -> Result<(Open, f32, Line), Line> {
     let (device, output) = match source {
         Source::Everything => (default_device().ok_or("No audio output found")?, HAS_LOOPBACK),
         Source::Output(wanted) | Source::Input(wanted) => {
             let output = matches!(source, Source::Output(_));
             let device = devices(output).into_iter().find(|d| device_id(d).as_ref() == Some(&wanted.id));
-            (device.ok_or_else(|| format!("{} isn't connected", wanted.name))?, output)
+            (device.ok_or_else(|| Line::new(source, &wanted.name, |n| format!("{n} isn't connected")))?, output)
         }
         #[cfg(windows)]
         Source::App { exe, name } => {
-            let pid = crate::apps::find(exe, None).ok_or_else(|| format!("Waiting for {name} to open"))?;
+            let pid = crate::apps::find(exe, None).ok_or_else(|| Line::new(source, name, |n| format!("Waiting for {n} to open")))?;
             let (frames, ended) = (shared.clone(), shared.clone());
             let capture = crate::apps::Capture::start(
                 pid,
                 move |block| frames.write(block.iter().copied()),
                 move || ended.ask_to_reopen(),
             )
-            .map_err(|e| format!("Can't listen to {name}: {e}"))?;
-            return Ok((Open::App(capture), crate::apps::RATE as f32, format!("Listening to {name}")));
+            .map_err(|e| Line::new(source, name, |n| format!("Can't listen to {n}: {e}")))?;
+            let line = Line::new(source, name, |n| format!("Listening to {n}"));
+            return Ok((Open::App(capture), crate::apps::RATE as f32, line));
         }
         #[cfg(not(windows))]
-        Source::App { name, .. } => return Err(format!("Can't listen to only {name} on this system")),
+        Source::App { name, .. } => {
+            return Err(Line::new(source, name, |n| format!("Can't listen to only {n} on this system")));
+        }
     };
     let name = device.to_string();
-    let problem = |e: cpal::Error| format!("Can't listen to {name}: {e}");
-    let config = if output { device.default_output_config() } else { device.default_input_config() }.map_err(problem)?;
+    let problem = |e: String| Line::new(source, &name, |n| format!("Can't listen to {n}: {e}"));
+    let config = if output { device.default_output_config() } else { device.default_input_config() }.map_err(|e| problem(e.to_string()))?;
     let sample_rate = config.sample_rate() as f32;
-    let stream = stream(shared, &device, config).map_err(|e| format!("Can't listen to {name}: {e}"))?;
+    let stream = stream(shared, &device, config).map_err(problem)?;
     let id = device_id(&device);
-    Ok((Open::Device { _stream: stream, id }, sample_rate, format!("Listening to {name}")))
+    let line = Line::new(source, &name, |n| format!("Listening to {n}"));
+    Ok((Open::Device { _stream: stream, id }, sample_rate, line))
 }
 
 fn stream(shared: &Arc<Shared>, device: &cpal::Device, config: cpal::SupportedStreamConfig) -> Result<cpal::Stream, String> {

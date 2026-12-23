@@ -67,6 +67,14 @@ fn choose(processes: &HashMap<u32, Process>, playing: &[u32], exe: &str, current
     })
 }
 
+/// The part of a block of version information that starts `offset` bytes in. The lengths in there
+/// were written by whoever built the program, so anything past the end of the block is left out.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn part(block: &[u16], offset: usize, length: usize) -> Option<&[u16]> {
+    let rest = block.get(offset / 2..).filter(|_| offset.is_multiple_of(2))?;
+    Some(&rest[..length.min(rest.len())])
+}
+
 #[cfg(windows)]
 pub use imp::*;
 
@@ -88,7 +96,7 @@ mod imp {
         OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
     };
 
-    use super::{App, Process, choose, owner};
+    use super::{App, Process, choose, owner, part};
 
     pub const RATE: u32 = 48_000;
 
@@ -181,16 +189,21 @@ mod imp {
             if size == 0 || GetFileVersionInfoW(path.as_ptr(), 0, size, info.as_mut_ptr().cast()) == 0 {
                 return None;
             }
+            // Where a value starts and how long Windows says it is. The unit depends on the value.
             let query = |key: &str| {
                 let key: Vec<u16> = key.encode_utf16().chain([0]).collect();
                 let (mut at, mut length) = (std::ptr::null_mut(), 0u32);
                 let found = VerQueryValueW(info.as_ptr().cast(), key.as_ptr(), &mut at, &mut length) != 0;
-                (found && !at.is_null() && length > 0).then(|| std::slice::from_raw_parts(at.cast::<u16>(), length as usize))
+                let offset = (at as usize).checked_sub(info.as_ptr() as usize)?;
+                (found && length > 0).then_some((offset, length as usize))
             };
-            // Here the length is in bytes: one language and code page pair takes four.
-            let language = query("\\VarFileInfo\\Translation").filter(|l| l.len() >= 4)?;
-            let value = query(&format!("\\StringFileInfo\\{:04x}{:04x}\\FileDescription", language[0], language[1]))?;
-            Some(text(value).trim().to_string()).filter(|name| !name.is_empty())
+            let block: &[u16] = bytemuck::cast_slice(&info);
+            // This length is in bytes: one language and code page pair takes four.
+            let (offset, bytes) = query("\\VarFileInfo\\Translation")?;
+            let &[language, page, ..] = part(block, offset, bytes / 2)? else { return None };
+            // This one is in characters.
+            let (offset, characters) = query(&format!("\\StringFileInfo\\{language:04x}{page:04x}\\FileDescription"))?;
+            Some(text(part(block, offset, characters)?).trim().to_string()).filter(|name| !name.is_empty())
         }
     }
 
@@ -278,6 +291,17 @@ mod imp {
         }
         client.stop_stream()
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn programs_say_what_they_are_called() {
+            // The test program itself carries the description from build.rs.
+            assert_eq!(description(std::process::id()).as_deref(), Some("Stipple music visualizer"));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -324,6 +348,16 @@ mod tests {
         assert_eq!(choose(&processes(&[(1, 0, "explorer.exe")]), &[], "Spotify.exe", Some(10)), None);
         let second = processes(&[(40, 1, "Spotify.exe"), (41, 40, "Spotify.exe")]);
         assert_eq!(choose(&second, &[], "Spotify.exe", Some(10)), Some(40));
+    }
+
+    #[test]
+    fn version_information_is_not_read_past_its_end() {
+        let block = [10, 11, 12, 13];
+        assert_eq!(part(&block, 2, 2), Some(&block[1..3]));
+        assert_eq!(part(&block, 4, 100), Some(&block[2..]));
+        assert_eq!(part(&block, 8, 1), Some(&block[4..]));
+        assert_eq!(part(&block, 10, 1), None);
+        assert_eq!(part(&block, 3, 1), None);
     }
 
     #[test]
