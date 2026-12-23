@@ -107,7 +107,7 @@ Stipple never records or saves sound, and it doesn't connect to the internet.
 ## If something goes wrong
 
 Stipple is new. The Windows version has been tested on only one PC so far, and the Linux version only
-on virtual screens without a graphics card, so reports from other hardware are welcome.
+on virtual screens and in WSL, so reports from other hardware are welcome.
 
 Settings and a log are in `%APPDATA%\Stipple` on Windows and `~/.config/stipple` on Linux. If the picture is broken or the app closes at
 startup, set the environment variable `STIPPLE_BACKEND` to `dx12` (Windows), `gl` (Linux) or `vulkan` to

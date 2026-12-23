@@ -94,13 +94,18 @@ impl Gpu {
         }))
         .map_err(|e| format!("no usable graphics adapter: {e}"))?;
         log::info!("graphics: {:?}", adapter.get_info());
+        // Older OpenGL has no compute shaders, and we don't use them, so don't insist on them.
+        let needs = match adapter.get_info().backend {
+            wgpu::Backend::Gl => wgpu::Limits::downlevel_webgl2_defaults(),
+            _ => wgpu::Limits::downlevel_defaults(),
+        };
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("stipple"),
             required_limits: wgpu::Limits {
                 // DX12 sets this many slots aside up front, a million by default, which costs
                 // tens of MB of system memory on integrated graphics. We use a few dozen.
                 max_non_sampler_bindings: 4096,
-                ..wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits())
+                ..needs.using_resolution(adapter.limits())
             },
             memory_hints: wgpu::MemoryHints::MemoryUsage,
             ..Default::default()
