@@ -102,10 +102,7 @@ pub fn restart(args: &[String]) -> io::Result<()> {
 
 /// Shows the download page in the browser.
 pub fn open_page() {
-    let open = if cfg!(windows) { "explorer" } else { "xdg-open" };
-    if let Err(e) = Command::new(open).arg(format!("{RELEASES}/latest")).spawn() {
-        log::warn!("could not open the download page: {e}");
-    }
+    crate::platform::open(format!("{RELEASES}/latest").as_ref());
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

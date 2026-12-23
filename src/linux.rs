@@ -96,6 +96,12 @@ pub fn starts_with_system() -> bool {
     autostart_file().is_some_and(|f| f.exists())
 }
 
+/// The program that starts at login, if that is turned on.
+pub fn login_program() -> Option<PathBuf> {
+    let text = std::fs::read_to_string(autostart_file()?).ok()?;
+    unquoted(text.lines().find_map(|line| line.strip_prefix("Exec="))?).map(PathBuf::from)
+}
+
 pub fn set_starts_with_system(on: bool) -> io::Result<()> {
     let file = autostart_file().ok_or(io::ErrorKind::NotFound)?;
     if !on {
@@ -124,6 +130,20 @@ fn quoted(path: &str) -> String {
         }
     }
     out + "\""
+}
+
+/// The path in an Exec line that `quoted` made. None for lines that someone else wrote.
+fn unquoted(line: &str) -> Option<String> {
+    let inner = line.strip_prefix('"')?.strip_suffix('"')?;
+    let path = inner.replace(r"\\", r"\");
+    let (mut out, mut chars) = (String::new(), path.chars());
+    while let Some(c) = chars.next() {
+        out.push(match c {
+            '\\' | '%' => chars.next()?,
+            c => c,
+        });
+    }
+    (quoted(&out) == line).then_some(out)
 }
 
 /// Shows a message where someone who didn't start us from a terminal can see it.
@@ -271,5 +291,9 @@ mod tests {
     fn paths_survive_a_desktop_file() {
         assert_eq!(quoted("/opt/My Apps/stipple"), r#""/opt/My Apps/stipple""#);
         assert_eq!(quoted(r"/a$b%c\d"), r#""/a\\$b%%c\\\\d""#);
+        for path in ["/opt/My Apps/stipple", r"/a$b%c\d", r#"/`"\\%%/x"#] {
+            assert_eq!(unquoted(&quoted(path)).as_deref(), Some(path));
+        }
+        assert_eq!(unquoted("stipple --demo"), None);
     }
 }

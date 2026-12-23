@@ -32,18 +32,30 @@ const NAME_SHOWS_FOR: Duration = Duration::from_millis(2200);
 /// Messages in the middle leave after a while, so they don't burn in or keep the screen lit.
 const HINT_SHOWS_FOR: Duration = Duration::from_secs(20);
 const NEWS_SHOWS_FOR: Duration = Duration::from_secs(12);
-/// Without an answer the question about updates leaves too, and comes back with the pointer.
-const QUESTION_SHOWS_FOR: Duration = Duration::from_secs(60);
+/// Without an answer the notices of the first start leave too, and come back with the pointer.
+const NOTICE_SHOWS_FOR: Duration = Duration::from_secs(60);
+/// The second click of a double click on a notice must not answer the next one, or go full screen.
+const NOTICE_PAUSE: Duration = Duration::from_secs(1);
 const EDGE: f64 = 7.0;
+const MAKER: &str = "https://magicapps.dev";
+const REPOSITORY: &str = env!("CARGO_PKG_REPOSITORY");
+/// How often to look whether the graphics driver is back, at first and when it takes long.
+const RECOVER_EVERY: Duration = Duration::from_secs(1);
+const RECOVER_EVERY_LATER: Duration = Duration::from_secs(60);
+/// Graphics that fail again this soon count as failing in a row. Stipple may be what upsets the
+/// driver then, and each time can freeze the whole screen for seconds, so it doesn't go on forever.
+const STEADY_AFTER: Duration = Duration::from_secs(120);
+const LOSSES_IN_A_ROW: u32 = 3;
 
 const SHUFFLE: [(u32, &str); 6] =
     [(0, "Off"), (30, "Every 30 seconds"), (60, "Every minute"), (180, "Every 3 minutes"), (600, "Every 10 minutes"), (1800, "Every 30 minutes")];
 
 /// Returns true when Stipple should start again, as the new version.
 pub fn run(demo: bool) -> Result<bool, String> {
+    let no_start = |e: String| format!("Stipple could not start.\n\n{e}");
     #[cfg(target_os = "linux")]
-    crate::linux::check_desktop()?;
-    let events = EventLoop::new().map_err(|e| e.to_string())?;
+    crate::linux::check_desktop().map_err(no_start)?;
+    let events = EventLoop::new().map_err(|e| no_start(e.to_string()))?;
     let mut app = App { demo, screen: None, problem: None };
     events.run_app(&mut app).map_err(|e| e.to_string())?;
     match app.problem {
@@ -72,7 +84,8 @@ struct Screen {
     renderer: Renderer,
     egui: egui_winit::State,
     egui_renderer: egui_wgpu::Renderer,
-    surface: wgpu::Surface<'static>,
+    /// None while waiting for the graphics driver to come back.
+    surface: Option<wgpu::Surface<'static>>,
     config: wgpu::SurfaceConfiguration,
     gpu: Gpu,
     window: Arc<Window>,
@@ -99,14 +112,25 @@ struct Screen {
     covered: bool,
     covered_until: Instant,
     awake_requested: bool,
+    graphics_since: Instant,
+    losses: u32,
+    recover_tries: u32,
+    recover_at: Instant,
     starts_with_system: bool,
     updater: Option<Updater>,
     news: Option<News>,
     /// The news still has to be shown on the picture, which waits until that is lit.
     news_is_new: bool,
     news_until: Instant,
-    question_until: Instant,
+    notice_until: Instant,
     restart: bool,
+}
+
+/// What a new user has to know or decide, one at a time.
+#[derive(Clone, Copy, PartialEq)]
+enum Notice {
+    Flashing,
+    Updates,
 }
 
 /// What the menu asked for, applied once egui is done borrowing.
@@ -123,7 +147,7 @@ impl ApplicationHandler for App {
             match Screen::open(events, self.demo) {
                 Ok(screen) => self.screen = Some(screen),
                 Err(problem) => {
-                    self.problem = Some(problem);
+                    self.problem = Some(format!("Stipple could not start.\n\n{problem}"));
                     events.exit();
                 }
             }
@@ -140,6 +164,11 @@ impl ApplicationHandler for App {
 
     fn about_to_wait(&mut self, events: &ActiveEventLoop) {
         if let Some(screen) = &mut self.screen {
+            if let Err(problem) = screen.recover(events) {
+                self.problem = Some(problem);
+                events.exit();
+                return;
+            }
             let now = Instant::now();
             if now >= screen.next_frame {
                 screen.window.request_redraw();
@@ -199,7 +228,51 @@ fn start_graphics(
     if let Some(error) = errors.into_iter().flatten().next() {
         return Err(error.to_string());
     }
+    if gpu.is_lost() {
+        return Err("the graphics device was lost right away".into());
+    }
     Ok((surface, config, gpu, renderer))
+}
+
+/// Whether to accept drawing in software, for each round of trying.
+///
+/// Linux often has a Vulkan that computes everything on the processor, also where OpenGL could use
+/// the graphics chip. That is only better than nothing.
+const ROUNDS: &[bool] = if cfg!(target_os = "linux") { &[false, true] } else { &[true] };
+
+fn find_graphics(events: &ActiveEventLoop, window: &Arc<Window>, rounds: &[bool]) -> Result<Graphics, String> {
+    let mut problems = Vec::new();
+    for &software in rounds {
+        for backends in gpu::backends() {
+            match start_graphics(events, window, backends, software) {
+                Ok(graphics) => return Ok(graphics),
+                Err(e) => {
+                    log::warn!("{backends:?}: {e}");
+                    problems.push(format!("{backends:?}: {e}"));
+                }
+            }
+        }
+    }
+    Err(problems.join("\n"))
+}
+
+/// What draws the menu and the messages.
+fn start_interface(
+    window: &Window,
+    gpu: &Gpu,
+    config: &wgpu::SurfaceConfiguration,
+) -> (egui_winit::State, egui_wgpu::Renderer) {
+    let context = egui::Context::default();
+    context.set_theme(egui::Theme::Dark);
+    let egui = egui_winit::State::new(
+        context,
+        ViewportId::ROOT,
+        window,
+        Some(window.scale_factor() as f32),
+        None,
+        Some(gpu.device.limits().max_texture_dimension_2d as usize),
+    );
+    (egui, egui_wgpu::Renderer::new(&gpu.device, config.format, Default::default()))
 }
 
 impl Screen {
@@ -234,37 +307,8 @@ impl Screen {
             window.set_fullscreen(Some(Fullscreen::Borderless(None)));
         }
 
-        let mut problems = Vec::new();
-        let mut started = None;
-        // Linux often has a Vulkan that computes everything on the processor, also where OpenGL
-        // could use the graphics chip. That is only better than nothing.
-        let rounds: &[bool] = if cfg!(target_os = "linux") { &[false, true] } else { &[true] };
-        let tries = rounds.iter().flat_map(|&software| gpu::backends().into_iter().map(move |b| (b, software)));
-        for (backends, software) in tries {
-            match start_graphics(events, &window, backends, software) {
-                Ok(graphics) => {
-                    started = Some(graphics);
-                    break;
-                }
-                Err(e) => {
-                    log::warn!("{backends:?}: {e}");
-                    problems.push(format!("{backends:?}: {e}"));
-                }
-            }
-        }
-        let (surface, config, gpu, renderer) = started.ok_or_else(|| problems.join("\n"))?;
-
-        let context = egui::Context::default();
-        context.set_theme(egui::Theme::Dark);
-        let egui = egui_winit::State::new(
-            context,
-            ViewportId::ROOT,
-            &window,
-            Some(window.scale_factor() as f32),
-            None,
-            Some(gpu.device.limits().max_texture_dimension_2d as usize),
-        );
-        let egui_renderer = egui_wgpu::Renderer::new(&gpu.device, config.format, Default::default());
+        let (surface, config, gpu, renderer) = find_graphics(events, &window, ROUNDS)?;
+        let (egui, egui_renderer) = start_interface(&window, &gpu, &config);
         window.set_visible(true);
 
         let now = Instant::now();
@@ -280,7 +324,7 @@ impl Screen {
             renderer,
             egui,
             egui_renderer,
-            surface,
+            surface: Some(surface),
             config,
             gpu,
             window,
@@ -303,11 +347,15 @@ impl Screen {
             covered: false,
             covered_until: now,
             awake_requested: false,
+            graphics_since: now,
+            losses: 0,
+            recover_tries: 0,
+            recover_at: now,
             starts_with_system: platform::starts_with_system(),
             news: None,
             news_is_new: false,
             news_until: now,
-            question_until: now + QUESTION_SHOWS_FOR,
+            notice_until: now + NOTICE_SHOWS_FOR,
             restart: false,
         })
     }
@@ -322,7 +370,9 @@ impl Screen {
                 if !self.minimized {
                     self.config.width = size.width;
                     self.config.height = size.height;
-                    self.surface.configure(&self.gpu.device, &self.config);
+                    if let Some(surface) = &self.surface {
+                        surface.configure(&self.gpu.device, &self.config);
+                    }
                     self.remember_window();
                     self.next_frame = Instant::now();
                 }
@@ -452,9 +502,56 @@ impl Screen {
         self.heard_anything |= self.audio.silent_for == 0.0;
     }
 
+    /// Starts the graphics afresh after the driver restarted or was updated, which can take a while.
+    fn recover(&mut self, events: &ActiveEventLoop) -> Result<(), String> {
+        let now = Instant::now();
+        if !self.gpu.is_lost() || now < self.recover_at {
+            return Ok(());
+        }
+        // The window has room for only one surface, so the old one goes first.
+        if self.surface.take().is_some() {
+            self.losses = if now - self.graphics_since < STEADY_AFTER { self.losses + 1 } else { 1 };
+            self.recover_tries = 0;
+            log::warn!("the graphics device was lost");
+            if self.losses > LOSSES_IN_A_ROW {
+                return Err("Stipple has to close, because the graphics driver keeps failing while it draws. \
+                            A newer graphics driver may help."
+                    .into());
+            }
+            // Give the driver a moment to finish what it is doing.
+            self.recover_at = now + RECOVER_EVERY;
+            self.next_frame = self.recover_at;
+            return Ok(());
+        }
+        // While a driver is replaced there is only drawing in software. Wait for the real thing
+        // rather than being stuck with that.
+        let rounds = if self.gpu.software { ROUNDS } else { &[false] };
+        match find_graphics(events, &self.window, rounds) {
+            Ok((surface, config, gpu, renderer)) => {
+                (self.egui, self.egui_renderer) = start_interface(&self.window, &gpu, &config);
+                (self.surface, self.config, self.gpu, self.renderer) = (Some(surface), config, gpu, renderer);
+                self.menu_open = false;
+                self.ui_visible = true;
+                self.graphics_since = now;
+                self.next_frame = now;
+                log::info!("the graphics are back");
+            }
+            Err(_) => {
+                self.recover_tries += 1;
+                self.recover_at = now + if self.recover_tries < 60 { RECOVER_EVERY } else { RECOVER_EVERY_LATER };
+                self.next_frame = self.recover_at;
+            }
+        }
+        Ok(())
+    }
+
     /// Returns true when the program should end.
     fn redraw(&mut self) -> bool {
         let now = Instant::now();
+        if self.gpu.is_lost() {
+            self.next_frame = self.recover_at;
+            return false;
+        }
         let dt = (now - self.last_frame).as_secs_f32().clamp(0.001, 0.1);
         self.last_frame = now;
         self.listen(dt);
@@ -484,7 +581,7 @@ impl Screen {
         if !pointer_active && !self.menu_open {
             self.show_cursor(false);
         }
-        let needs_ui = pointer_active || self.menu_open || now < self.name_until || now < self.news_until || self.asks(now) || self.hint().is_some();
+        let needs_ui = pointer_active || self.menu_open || now < self.name_until || now < self.news_until || self.notice(now).is_some() || self.hint().is_some();
         let dark = self.lit < 0.004;
         if !self.settings.pause_when_covered || self.minimized {
             self.covered = false;
@@ -558,22 +655,40 @@ impl Screen {
         Some(if status.listening { format!("{}\nPlay something, or right-click for options", status.text) } else { status.text })
     }
 
-    /// Whether to show the question about updates.
-    fn asks(&self, now: Instant) -> bool {
-        self.updater.is_some()
+    fn just_answered(&self, now: Instant) -> bool {
+        now + NOTICE_SHOWS_FOR < self.notice_until + NOTICE_PAUSE
+    }
+
+    fn notice(&self, now: Instant) -> Option<Notice> {
+        if now >= self.notice_until && now - self.last_pointer >= CURSOR_HIDES_AFTER {
+            None
+        } else if !self.settings.knows_flashing {
+            Some(Notice::Flashing)
+        } else if self.updater.is_some()
             && self.settings.update_automatically.is_none()
-            && (now < self.question_until || now - self.last_pointer < CURSOR_HIDES_AFTER)
+            && !self.just_answered(now)
+        {
+            Some(Notice::Updates)
+        } else {
+            None
+        }
     }
 
     fn draw(&mut self, dt: f32, needs_ui: bool) -> bool {
         use wgpu::CurrentSurfaceTexture as Next;
-        let surface_texture = match self.surface.get_current_texture() {
+        let Some(surface) = &self.surface else { return false };
+        let surface_texture = match surface.get_current_texture() {
             Next::Success(t) | Next::Suboptimal(t) => t,
-            Next::Outdated | Next::Lost => {
-                self.surface.configure(&self.gpu.device, &self.config);
+            Next::Outdated => {
+                surface.configure(&self.gpu.device, &self.config);
                 return false;
             }
-            Next::Timeout | Next::Occluded | Next::Validation => {
+            // Validation errors end the program, except those that come from a lost device.
+            Next::Lost | Next::Validation => {
+                self.gpu.give_up();
+                return false;
+            }
+            Next::Timeout | Next::Occluded => {
                 self.next_frame = Instant::now() + DARK_CHECK;
                 return false;
             }
@@ -617,7 +732,8 @@ impl Screen {
         let news_left = self.news_until.saturating_duration_since(Instant::now()).as_secs_f32();
         let news = self.news;
         let can_update = self.updater.is_some();
-        let asks = self.asks(Instant::now()) && !self.menu_open;
+        let notice = self.notice(Instant::now()).filter(|_| !self.menu_open);
+        let just_answered = self.just_answered(Instant::now());
         let can_drag = !self.settings.fullscreen && self.edge_under_pointer().is_none();
         let available = match &self.feed {
             Feed::Live(shared) if self.menu_open => Some(shared.available()),
@@ -632,7 +748,7 @@ impl Screen {
         let output = context.run_ui(input, |ui| {
             let area = ui.max_rect();
             let whole = ui.interact(area, ui.scope_id().with("picture"), Sense::click_and_drag());
-            if whole.double_clicked() {
+            if whole.double_clicked() && !just_answered {
                 actions.push(Action::Fullscreen);
             }
             drag |= can_drag && whole.drag_started_by(egui::PointerButton::Primary);
@@ -646,8 +762,10 @@ impl Screen {
                 })
                 .is_some();
 
-            if asks {
-                question(ui, &mut settings.update_automatically);
+            match notice {
+                Some(Notice::Flashing) => flashing(ui, &mut settings.knows_flashing),
+                Some(Notice::Updates) => question(ui, &mut settings.update_automatically),
+                None => {}
             }
 
             let painter = ui.painter();
@@ -744,6 +862,9 @@ impl Screen {
         {
             updater.turn(self.settings.update_automatically == Some(true));
         }
+        if self.settings.knows_flashing != before.knows_flashing {
+            self.notice_until = Instant::now() + NOTICE_SHOWS_FOR;
+        }
         if self.settings.shuffle_seconds != before.shuffle_seconds {
             self.last_shuffle = Instant::now();
         }
@@ -789,24 +910,64 @@ fn source_menu(ui: &mut egui::Ui, source: &mut Source, available: &Available) {
     });
 }
 
-/// Asks once whether Stipple may go online for updates.
-fn question(ui: &mut egui::Ui, answer: &mut Option<bool>) {
+/// A panel at the top of the picture.
+fn panel(ui: &mut egui::Ui, title: &str, text: &str, buttons: impl FnOnce(&mut egui::Ui)) {
     let room = ui.max_rect().width() - 40.0;
-    egui::Area::new(egui::Id::unique("update question")).anchor(Align2::CENTER_TOP, egui::vec2(0.0, 16.0)).show(ui.ctx(), |ui| {
+    egui::Area::new(egui::Id::unique("notice")).anchor(Align2::CENTER_TOP, egui::vec2(0.0, 16.0)).show(ui.ctx(), |ui| {
         egui::Frame::popup(ui.style()).show(ui, |ui| {
             ui.set_max_width(room.clamp(120.0, 340.0));
-            ui.strong("Should Stipple keep itself up to date?");
-            ui.label("It would look for new versions on GitHub, at the start and once a day. Otherwise it never goes online. You can change this in the menu.");
-            ui.horizontal(|ui| {
-                if ui.button("Yes, update automatically").clicked() {
-                    *answer = Some(true);
-                }
-                if ui.button("No, stay offline").clicked() {
-                    *answer = Some(false);
-                }
-            });
+            ui.strong(title);
+            ui.label(text);
+            ui.horizontal(buttons);
         });
     });
+}
+
+/// Warns once about the scenes that flash.
+fn flashing(ui: &mut egui::Ui, known: &mut bool) {
+    let text = "Tunnel, Whirlpool, Waveform and other scenes can flash quickly with the music. \
+                That can trigger seizures in people with photosensitive epilepsy.";
+    panel(ui, "Some scenes flash", text, |ui| *known |= ui.button("OK").clicked());
+}
+
+/// Asks once whether Stipple may go online for updates.
+fn question(ui: &mut egui::Ui, answer: &mut Option<bool>) {
+    let text = "It would look for new versions on GitHub, at the start and once a day. Otherwise it never goes online. You can change this in the menu.";
+    panel(ui, "Should Stipple keep itself up to date?", text, |ui| {
+        if ui.button("Yes, update automatically").clicked() {
+            *answer = Some(true);
+        }
+        if ui.button("No, stay offline").clicked() {
+            *answer = Some(false);
+        }
+    });
+}
+
+fn about(ui: &mut egui::Ui) {
+    let open = |ui: &mut egui::Ui, label: &str, hover: &str, target: &str| {
+        if ui.button(label).on_hover_text(hover).clicked() {
+            platform::open(target.as_ref());
+            ui.close();
+        }
+    };
+    ui.set_min_width(170.0);
+    ui.strong(format!("Stipple {}", update::CURRENT));
+    if ui.link("by MagicApps").on_hover_text(MAKER).clicked() {
+        platform::open(MAKER.as_ref());
+        ui.close();
+    }
+    ui.separator();
+    open(ui, "Stipple on GitHub…", REPOSITORY, REPOSITORY);
+    open(ui, "Report a problem…", "Opens GitHub in your browser", concat!(env!("CARGO_PKG_REPOSITORY"), "/issues/new"));
+    if let Some(folder) = crate::settings::folder()
+        && ui.button("Show the log…").on_hover_text("Opens the folder with stipple.log, which helps when reporting a problem").clicked()
+    {
+        platform::open(folder.as_os_str());
+        ui.close();
+    }
+    open(ui, "Licenses…", "Stipple is free under the MIT license, and built on other open source parts", &format!("{REPOSITORY}/blob/v{}/licenses/THIRD-PARTY.txt", update::CURRENT));
+    ui.separator();
+    ui.weak("Some scenes flash quickly.");
 }
 
 fn news_item(ui: &mut egui::Ui, news: News, actions: &mut Vec<Action>) {
@@ -899,6 +1060,7 @@ fn menu(
         ui.add(egui::Slider::new(&mut settings.brightness, 0.1..=1.0).show_value(false));
     });
     ui.separator();
+    ui.menu_button("About Stipple", about);
     if ui.button("Quit").clicked() {
         actions.push(Action::Quit);
     }
