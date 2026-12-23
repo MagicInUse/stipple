@@ -36,6 +36,8 @@ const SHUFFLE: [(u32, &str); 6] =
     [(0, "Off"), (30, "Every 30 seconds"), (60, "Every minute"), (180, "Every 3 minutes"), (600, "Every 10 minutes"), (1800, "Every 30 minutes")];
 
 pub fn run(demo: bool) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    crate::linux::check_desktop()?;
     let events = EventLoop::new().map_err(|e| e.to_string())?;
     let mut app = App { demo, screen: None, problem: None };
     events.run_app(&mut app).map_err(|e| e.to_string())?;

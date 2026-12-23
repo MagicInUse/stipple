@@ -2206,6 +2206,7 @@ dependencies = [
  "egui",
  "egui-wgpu",
  "egui-winit",
+ "libloading",
  "log",
  "png",
  "pollster",

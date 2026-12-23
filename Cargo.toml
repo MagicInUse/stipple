@@ -39,6 +39,7 @@ winreg = "0.56"
 cpal = "0.18"
 
 [target.'cfg(target_os = "linux")'.dependencies]
+libloading = "0.8"
 png = "0.18"
 pulseaudio = "0.3"
 wgpu = { version = "30", default-features = false, features = ["gles"] }

@@ -68,6 +68,9 @@ It needs a 64-bit Intel or AMD PC, a desktop from about 2019 or later (glibc 2.2
 PulseAudio for sound, and a graphics driver with Vulkan or OpenGL. On Wayland it runs through XWayland,
 which the common desktops include.
 
+If something is missing, start Stipple from a terminal and it says which package to install. On a slim
+system that is often `libxkbcommon-x11` (`libxkbcommon-x11-0` on Ubuntu and Debian).
+
 ## Controls
 
 | To do this | Do this |

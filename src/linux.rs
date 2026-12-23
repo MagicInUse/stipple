@@ -19,6 +19,39 @@ use crate::platform::{Rect, cut};
 /// The name desktops know the program by: its .desktop file, window class and icon.
 pub const ID: &str = "stipple";
 
+/// What the window needs from the system, with the Debian and Fedora packages it is in. These are
+/// loaded while running, and without one of them opening the window would end in a crash.
+const LIBRARIES: [(&str, &str, &str); 6] = [
+    ("libX11.so.6", "libx11-6", "libX11"),
+    ("libX11-xcb.so.1", "libx11-xcb1", "libX11-xcb"),
+    ("libXcursor.so.1", "libxcursor1", "libXcursor"),
+    ("libXi.so.6", "libxi6", "libXi"),
+    ("libxkbcommon.so.0", "libxkbcommon0", "libxkbcommon"),
+    ("libxkbcommon-x11.so.0", "libxkbcommon-x11-0", "libxkbcommon-x11"),
+];
+
+/// Explains what is missing if there is no way to open a window here.
+pub fn check_desktop() -> Result<(), String> {
+    // Safety: these are the system's own libraries, which are about to be loaded anyway.
+    let missing: Vec<_> = LIBRARIES.iter().filter(|(file, ..)| unsafe { libloading::Library::new(file) }.is_err()).collect();
+    if !missing.is_empty() {
+        let list = |part: fn(&(&'static str, &'static str, &'static str)) -> &'static str| {
+            missing.iter().map(|m| part(m)).collect::<Vec<_>>().join(" ")
+        };
+        return Err(format!(
+            "Your system is missing something Stipple needs: {}\n\nOn Ubuntu or Debian, install it with:\n  \
+             sudo apt install {}\nOn Fedora or AlmaLinux:\n  sudo dnf install {}",
+            list(|m| m.0),
+            list(|m| m.1),
+            list(|m| m.2)
+        ));
+    }
+    if std::env::var_os("DISPLAY").is_none_or(|d| d.is_empty()) {
+        return Err("There is no desktop to open a window on. On Wayland, Stipple needs XWayland.".into());
+    }
+    Ok(())
+}
+
 /// Asks the desktop not to blank the screen or lock it.
 pub fn keep_awake(on: bool) {
     static REQUESTS: OnceLock<Sender<bool>> = OnceLock::new();
