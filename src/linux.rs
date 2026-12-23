@@ -104,7 +104,7 @@ pub fn set_starts_with_system(on: bool) -> io::Result<()> {
     // An AppImage runs from a temporary folder, but says where the file itself is.
     let program = match std::env::var_os("APPIMAGE") {
         Some(path) => path.into(),
-        None => std::env::current_exe()?,
+        None => crate::update::program().ok_or(io::ErrorKind::NotFound)?.to_path_buf(),
     };
     let program = program.to_str().ok_or(io::ErrorKind::InvalidData)?;
     std::fs::create_dir_all(file.parent().unwrap())?;

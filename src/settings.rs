@@ -56,6 +56,9 @@ pub struct Settings {
     pub always_on_top: bool,
     pub title_bar: bool,
     pub fullscreen: bool,
+    /// Look for new versions and install them. Stipple never goes online without a yes, and asks
+    /// for as long as there is no answer.
+    pub update_automatically: Option<bool>,
     pub position: Option<[i32; 2]>,
     pub size: [u32; 2],
 }
@@ -74,6 +77,7 @@ impl Default for Settings {
             always_on_top: false,
             title_bar: true,
             fullscreen: false,
+            update_automatically: None,
             position: None,
             size: [960, 540],
         }

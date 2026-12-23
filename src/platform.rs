@@ -53,7 +53,7 @@ mod imp {
     pub fn set_starts_with_system(on: bool) -> std::io::Result<()> {
         let (key, _) = RegKey::predef(HKEY_CURRENT_USER).create_subkey(RUN_KEY)?;
         if on {
-            key.set_value(RUN_NAME, &format!("\"{}\"", std::env::current_exe()?.display()))
+            key.set_value(RUN_NAME, &format!("\"{}\"", crate::update::program().ok_or(std::io::ErrorKind::NotFound)?.display()))
         } else {
             key.delete_value(RUN_NAME)
         }

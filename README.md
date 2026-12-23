@@ -82,7 +82,7 @@ system that is often `libxkbcommon-x11` (`libxkbcommon-x11-0` on Ubuntu and Debi
 | Move the window | Drag the picture |
 
 The menu can also change scenes on a timer, hide the title bar, keep Stipple on top, start it when
-you log in and limit the frame rate.
+you log in, limit the frame rate and turn updates on or off.
 
 ## Choose what it listens to
 
@@ -94,7 +94,24 @@ Right-click and open **Listen to**:
 - **Output device** stays with one set of speakers or headphones.
 - **Microphone or other input** reacts to a microphone or line in.
 
-Stipple never records or saves sound, and it doesn't connect to the internet.
+Stipple never records or saves sound, and it sends nothing about what you play anywhere. The only thing
+it goes online for is a new version of itself, and only if you allow it.
+
+## Updates
+
+The first time it opens, Stipple asks whether it may keep itself up to date. If you say yes, it looks for a
+new version on this GitHub page when it starts and then once a day. It downloads the new version in the
+background and swaps it in, and you get it the next time Stipple starts. To have it right away, right-click
+and choose **Restart as Stipple …**.
+
+If it can't replace itself, for example because it's in a folder that only an administrator can change,
+the menu links to the download instead.
+
+If you say no, Stipple never goes online. You can change your answer with **Update automatically** in the
+menu. While it's on, GitHub sees your internet address, as with any download. Versions before 0.5.0 don't
+update themselves, so download the current one once.
+
+Every update is signed when it is built, and Stipple ignores anything without the right signature.
 
 ## Made to stay on
 

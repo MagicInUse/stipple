@@ -15,6 +15,7 @@ mod platform;
 mod pulse;
 mod scenes;
 mod settings;
+mod update;
 
 use std::io::Write;
 use std::sync::Mutex;
@@ -53,6 +54,12 @@ fn main() {
         }
         return;
     }
+    // The updater asks a new version this before it puts it in place.
+    if args.first().is_some_and(|a| a == "--version") {
+        println!("{}", update::CURRENT);
+        return;
+    }
+    update::program();
 
     let file = settings::folder().and_then(|f| {
         std::fs::create_dir_all(&f).ok()?;
@@ -60,15 +67,24 @@ fn main() {
     });
     let _ = log::set_boxed_logger(Box::new(Log(Mutex::new(file))));
     log::set_max_level(log::LevelFilter::Info);
-    log::info!("Stipple {}", env!("CARGO_PKG_VERSION"));
+    log::info!("Stipple {}", update::CURRENT);
     std::panic::set_hook(Box::new(|info| {
         log::error!("{info}");
         platform::show_error(&format!("Stipple ran into a problem and has to close.\n\n{info}"));
     }));
 
-    if let Err(problem) = app::run(args.iter().any(|a| a == "--demo")) {
-        log::error!("{problem}");
-        platform::show_error(&format!("Stipple could not start.\n\n{problem}"));
-        std::process::exit(1);
+    match app::run(args.iter().any(|a| a == "--demo")) {
+        Ok(false) => {}
+        Ok(true) => {
+            if let Err(e) = update::restart(&args) {
+                log::error!("could not start again: {e}");
+                platform::show_error(&format!("Stipple could not start again by itself. Please open it once more.\n\n{e}"));
+            }
+        }
+        Err(problem) => {
+            log::error!("{problem}");
+            platform::show_error(&format!("Stipple could not start.\n\n{problem}"));
+            std::process::exit(1);
+        }
     }
 }
