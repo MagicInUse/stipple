@@ -95,23 +95,23 @@ Right-click and open **Listen to**:
 - **Microphone or other input** reacts to a microphone or line in.
 
 Stipple never records or saves sound, and it sends nothing about what you play anywhere. The only thing
-it goes online for is a new version of itself.
+it goes online for is a new version of itself, and only if you allow it.
 
 ## Updates
 
-Stipple looks for a new version on this GitHub page when it starts and then once a day. It downloads the
-new version in the background and swaps it in, and you get it the next time Stipple starts. To have it
-right away, right-click and choose **Restart as Stipple …**.
+The first time it opens, Stipple asks whether it may keep itself up to date. If you say yes, it looks for a
+new version on this GitHub page when it starts and then once a day. It downloads the new version in the
+background and swaps it in, and you get it the next time Stipple starts. To have it right away, right-click
+and choose **Restart as Stipple …**.
 
 If it can't replace itself, for example because it's in a folder that only an administrator can change,
 the menu links to the download instead.
 
-Turn off **Update automatically** in the menu and Stipple never goes online. While it's on, GitHub sees
-your internet address, as with any download. Versions before 0.5.0 don't update themselves, so download
-the current one once.
+If you say no, Stipple never goes online. You can change your answer with **Update automatically** in the
+menu. While it's on, GitHub sees your internet address, as with any download. Versions before 0.5.0 don't
+update themselves, so download the current one once.
 
-Every update has to be signed with a key that isn't kept on GitHub, and Stipple ignores anything that
-isn't.
+Every update is signed when it is built, and Stipple ignores anything without the right signature.
 
 ## Made to stay on
 

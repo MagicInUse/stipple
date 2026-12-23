@@ -1,21 +1,19 @@
 #!/bin/bash
-# Lets Stipple update itself to a release. Run it once GitHub Actions has attached the downloads,
-# and before marking the release as the latest one:
+# Signs a release, which lets Stipple update itself to it. GitHub Actions runs this on the downloads
+# in a folder, before it attaches everything to the release:
 #
-#   packaging/sign-update.sh <private key> v0.5.0
-#   gh release edit v0.5.0 --latest
+#   packaging/sign-update.sh <private key> v0.5.0 <folder>
 #
-# It needs gh and openssl, which Git Bash on Windows has or can use.
+# The private key is the secret STIPPLE_UPDATE_KEY of the environment "release" on GitHub, which only
+# releases can use. To make a key, store it there with gh, and put its public half in update-key.pub:
 #
-# The private key never belongs in this repository or on GitHub. To make one, and put its public
-# half in packaging/update-key.pub:
+#   packaging/sign-update.sh --new-key <file for the backup>
 #
-#   packaging/sign-update.sh --new-key <private key>
-#
-# With a folder as third argument it signs the downloads in there and publishes nothing.
+# GitHub never shows a secret again, so that file is the only copy. It doesn't belong in this repository.
 set -euo pipefail
 
 repository=MagicInUse/stipple
+environment=release
 downloads="Stipple-windows.zip Stipple-linux-x86_64.tar.gz"
 public="$(cd "$(dirname "$0")" && pwd)/update-key.pub"
 
@@ -29,48 +27,39 @@ public_half() {
 }
 
 if [ "${1:-}" = "--new-key" ]; then
-    key="${2:?say where to put the private key}"
-    [ ! -e "$key" ] || fail "$key exists already. A new key can't update the Stipples that are out there."
+    key="${2:?say where to put the backup of the private key}"
+    [ ! -e "$key" ] || fail "$key exists already."
+    [ ! -s "$public" ] || fail "There is a key already. Stipples that are out there only trust that one."
+    # Only a release tag may use the key, not some other branch with a changed workflow.
+    gh api -X PUT "repos/$repository/environments/$environment" --silent \
+        -F 'deployment_branch_policy[protected_branches]=false' -F 'deployment_branch_policy[custom_branch_policies]=true'
+    rules="repos/$repository/environments/$environment/deployment-branch-policies"
+    if [ -z "$(gh api "$rules" -q '.branch_policies[] | select(.name == "v*" and .type == "tag") | .name')" ]; then
+        gh api -X POST "$rules" --silent -f name='v*' -f type=tag
+    fi
     (umask 077 && openssl genpkey -algorithm ed25519 -out "$key")
+    gh secret set STIPPLE_UPDATE_KEY --env "$environment" --repo "$repository" < "$key"
     public_half "$key" > "$public"
-    echo "Keep a copy of $key somewhere safe: without it, nobody's Stipple can update itself any more."
+    echo "Commit $public, and keep $key somewhere safe."
     exit
 fi
 
 key="${1:?say which private key to use}"
 tag="${2:?say which release to sign, such as v0.5.0}"
+folder="${3:?say where the downloads are}"
 [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "$tag is not a version such as v0.5.0"
+[ -s "$key" ] || fail "The private key is missing."
 [ "$(public_half "$key")" = "$(tr -d ' \r\n' < "$public")" ] || fail "This is not the key that Stipple checks for."
-
 key="$(cd "$(dirname "$key")" && pwd)/$(basename "$key")"
-if [ $# -ge 3 ]; then
-    cd "$3"
-else
-    folder="$(mktemp -d)"
-    trap 'rm -rf "$folder"' EXIT
-    cd "$folder"
-    # A signature says that the files are fine, so make sure that Actions made them.
-    gh api "repos/$repository/releases/tags/$tag" -q '.assets[] | "\(.name) \(.uploader.login)"' | tr -d '\r' > uploaders
-    for file in $downloads; do
-        grep -qxF "$file github-actions[bot]" uploaders || fail "$file is missing, or wasn't attached by GitHub Actions."
-        gh release download "$tag" --repo "$repository" --pattern "$file" --pattern "$file.sha256"
-        sha256sum -c "$file.sha256"
-    done
-fi
+cd "$folder"
 
-{
-    printf '{"version":"%s","files":{' "${tag#v}"
-    comma=
-    for file in $downloads; do
-        printf '%s"%s":"%s"' "$comma" "$file" "$(sha256sum < "$file" | cut -c 1-64)"
-        comma=,
-    done
-    printf '}}\n'
-} > update.json
+manifest="{\"version\":\"${tag#v}\",\"files\":{"
+comma=
+for file in $downloads; do
+    [ -s "$file" ] || fail "$file is missing."
+    hash="$(sha256sum < "$file")"
+    manifest+="$comma\"$file\":\"${hash%% *}\""
+    comma=,
+done
+echo "$manifest}}" | tee update.json
 openssl pkeyutl -sign -inkey "$key" -rawin -in update.json -out update.json.sig
-cat update.json
-
-if [ $# -lt 3 ]; then
-    gh release upload "$tag" update.json update.json.sig --repo "$repository"
-    echo "Signed. Now make it the latest: gh release edit $tag --latest --repo $repository"
-fi

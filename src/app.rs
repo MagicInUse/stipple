@@ -32,6 +32,8 @@ const NAME_SHOWS_FOR: Duration = Duration::from_millis(2200);
 /// Messages in the middle leave after a while, so they don't burn in or keep the screen lit.
 const HINT_SHOWS_FOR: Duration = Duration::from_secs(20);
 const NEWS_SHOWS_FOR: Duration = Duration::from_secs(12);
+/// Without an answer the question about updates leaves too, and comes back with the pointer.
+const QUESTION_SHOWS_FOR: Duration = Duration::from_secs(60);
 const EDGE: f64 = 7.0;
 
 const SHUFFLE: [(u32, &str); 6] =
@@ -103,6 +105,7 @@ struct Screen {
     /// The news still has to be shown on the picture, which waits until that is lit.
     news_is_new: bool,
     news_until: Instant,
+    question_until: Instant,
     restart: bool,
 }
 
@@ -269,7 +272,7 @@ impl Screen {
         Ok(Self {
             stage: Stage::new(settings.scene, seed),
             // The demo is for trying out scenes, which should not replace the program being worked on.
-            updater: if demo { None } else { Updater::start(settings.update_automatically) },
+            updater: if demo { None } else { Updater::start(settings.update_automatically == Some(true)) },
             feed: if demo { Feed::Demo(DemoTrack::new()) } else { Feed::Live(audio::start(settings.source.clone())) },
             settings,
             samples: vec![[0.0; 2]; HISTORY],
@@ -304,6 +307,7 @@ impl Screen {
             news: None,
             news_is_new: false,
             news_until: now,
+            question_until: now + QUESTION_SHOWS_FOR,
             restart: false,
         })
     }
@@ -480,7 +484,7 @@ impl Screen {
         if !pointer_active && !self.menu_open {
             self.show_cursor(false);
         }
-        let needs_ui = pointer_active || self.menu_open || now < self.name_until || now < self.news_until || self.hint().is_some();
+        let needs_ui = pointer_active || self.menu_open || now < self.name_until || now < self.news_until || self.asks(now) || self.hint().is_some();
         let dark = self.lit < 0.004;
         if !self.settings.pause_when_covered || self.minimized {
             self.covered = false;
@@ -489,11 +493,11 @@ impl Screen {
             self.covered = platform::covered(&self.window);
         }
         self.schedule(now, self.covered || dark && !needs_ui);
-        if self.minimized || self.covered || (dark && !needs_ui && self.lit == 0.0) {
+        if self.minimized || self.covered || (dark && !needs_ui && self.lit == 0.0 && !self.ui_visible) {
             return false;
         }
         if dark {
-            // Draw one last, fully black frame before going to sleep.
+            // Draw one last, fully black frame before going to sleep, and one after a message leaves.
             self.lit = 0.0;
         }
 
@@ -554,6 +558,13 @@ impl Screen {
         Some(if status.listening { format!("{}\nPlay something, or right-click for options", status.text) } else { status.text })
     }
 
+    /// Whether to show the question about updates.
+    fn asks(&self, now: Instant) -> bool {
+        self.updater.is_some()
+            && self.settings.update_automatically.is_none()
+            && (now < self.question_until || now - self.last_pointer < CURSOR_HIDES_AFTER)
+    }
+
     fn draw(&mut self, dt: f32, needs_ui: bool) -> bool {
         use wgpu::CurrentSurfaceTexture as Next;
         let surface_texture = match self.surface.get_current_texture() {
@@ -606,6 +617,7 @@ impl Screen {
         let news_left = self.news_until.saturating_duration_since(Instant::now()).as_secs_f32();
         let news = self.news;
         let can_update = self.updater.is_some();
+        let asks = self.asks(Instant::now()) && !self.menu_open;
         let can_drag = !self.settings.fullscreen && self.edge_under_pointer().is_none();
         let available = match &self.feed {
             Feed::Live(shared) if self.menu_open => Some(shared.available()),
@@ -633,6 +645,10 @@ impl Screen {
                     menu(ui, settings, starts_with_system, available.as_ref(), scene, can_update, &mut actions);
                 })
                 .is_some();
+
+            if asks {
+                question(ui, &mut settings.update_automatically);
+            }
 
             let painter = ui.painter();
             if let Some(news) = news.filter(|_| news_left > 0.0) {
@@ -726,7 +742,7 @@ impl Screen {
         if self.settings.update_automatically != before.update_automatically
             && let Some(updater) = &self.updater
         {
-            updater.turn(self.settings.update_automatically);
+            updater.turn(self.settings.update_automatically == Some(true));
         }
         if self.settings.shuffle_seconds != before.shuffle_seconds {
             self.last_shuffle = Instant::now();
@@ -770,6 +786,26 @@ fn source_menu(ui: &mut egui::Ui, source: &mut Source, available: &Available) {
         group(ui, "Only this app", apps, is_app, "closed or silent");
         group(ui, "Output device", available.outputs.iter().cloned().map(Source::Output).collect(), is_output, "not connected");
         group(ui, "Microphone or other input", available.inputs.iter().cloned().map(Source::Input).collect(), is_input, "not connected");
+    });
+}
+
+/// Asks once whether Stipple may go online for updates.
+fn question(ui: &mut egui::Ui, answer: &mut Option<bool>) {
+    let room = ui.max_rect().width() - 40.0;
+    egui::Area::new(egui::Id::unique("update question")).anchor(Align2::CENTER_TOP, egui::vec2(0.0, 16.0)).show(ui.ctx(), |ui| {
+        egui::Frame::popup(ui.style()).show(ui, |ui| {
+            ui.set_max_width(room.clamp(120.0, 340.0));
+            ui.strong("Should Stipple keep itself up to date?");
+            ui.label("It would look for new versions on GitHub, at the start and once a day. Otherwise it never goes online. You can change this in the menu.");
+            ui.horizontal(|ui| {
+                if ui.button("Yes, update automatically").clicked() {
+                    *answer = Some(true);
+                }
+                if ui.button("No, stay offline").clicked() {
+                    *answer = Some(false);
+                }
+            });
+        });
     });
 }
 
@@ -847,8 +883,11 @@ fn menu(
         }
     }
     if can_update {
-        ui.checkbox(&mut settings.update_automatically, "Update automatically")
-            .on_hover_text("Looks on GitHub once a day. Turned off, Stipple never goes online");
+        let mut on = settings.update_automatically == Some(true);
+        let hover = "Looks on GitHub once a day. Turned off, Stipple never goes online";
+        if ui.checkbox(&mut on, "Update automatically").on_hover_text(hover).changed() {
+            settings.update_automatically = Some(on);
+        }
     }
     ui.menu_button("Quality", |ui| {
         for (quality, label) in Quality::ALL {

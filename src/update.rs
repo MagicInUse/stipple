@@ -1,9 +1,10 @@
 //! Automatic updates: looks at the newest release once a day, and puts it in place of this program
 //! while that keeps running. The new version takes over the next time Stipple starts.
 //!
-//! A release says what is in it in update.json. That file is signed with a key that is not on
-//! GitHub, and only the public half is in here, so whoever gets hold of the release page alone
-//! can't put another program on people's computers. packaging/sign-update.sh makes both files.
+//! A release says what is in it in update.json. That file is signed with a key that only the release
+//! workflow on GitHub can use, and only the public half is in here, so whoever can change nothing but
+//! the files of a release can't put another program on people's computers. packaging/sign-update.sh
+//! makes both files.
 //!
 //! The log may end up in a public report, so nothing in here logs a path.
 
