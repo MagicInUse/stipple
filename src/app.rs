@@ -113,7 +113,7 @@ struct Screen {
     next_frame: Instant,
     last_shuffle: Instant,
     last_pointer: Instant,
-    /// The last click, key or movement of the pointer.
+    /// The last click, key, movement of the pointer, or change of the window's place or focus.
     last_used: Instant,
     pointer: PhysicalPosition<f64>,
     cursor_shown: bool,
@@ -453,7 +453,12 @@ impl Screen {
                     self.next_frame = Instant::now();
                 }
             }
-            WindowEvent::Moved(_) => self.remember_window(),
+            WindowEvent::Moved(_) => {
+                self.last_used = Instant::now();
+                self.remember_window();
+            }
+            // Bringing the window to the front is use too, even before the first click or key.
+            WindowEvent::Focused(_) => self.last_used = Instant::now(),
             WindowEvent::CursorMoved { position, .. } => {
                 // Windows repeats this event while the pointer rests; only real movement counts.
                 if (position.x - self.pointer.x).abs() + (position.y - self.pointer.y).abs() > 1.0 {
