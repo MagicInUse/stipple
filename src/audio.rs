@@ -27,6 +27,8 @@ pub enum Source {
     /// Whatever the default output device plays.
     #[default]
     Everything,
+    /// The same, together with the default microphone.
+    EverythingAndVoice,
     Output(Device),
     Input(Device),
     App { exe: String, name: String },
@@ -42,6 +44,7 @@ impl Source {
     pub fn name(&self) -> &str {
         match self {
             Source::Everything => "everything you hear",
+            Source::EverythingAndVoice => "everything you hear & say",
             Source::Output(device) | Source::Input(device) => &device.name,
             Source::App { name, .. } => name,
         }
@@ -51,6 +54,7 @@ impl Source {
     fn kind(&self) -> &'static str {
         match self {
             Source::Everything => "the default output",
+            Source::EverythingAndVoice => "the default output and microphone",
             Source::Output(_) => "a chosen output",
             Source::Input(_) => "a chosen input",
             Source::App { .. } => "one app",
@@ -63,12 +67,19 @@ impl Source {
 pub struct Line {
     shown: String,
     logged: String,
+    incomplete: bool,
 }
 
 impl Line {
     /// `words` puts a name into the sentence.
     pub fn new(source: &Source, name: &str, words: impl Fn(&str) -> String) -> Self {
-        Self { shown: words(name), logged: words(source.kind()) }
+        Self { shown: words(name), logged: words(source.kind()), incomplete: false }
+    }
+
+    /// For when the computer is heard, but `why` the microphone isn't.
+    pub fn without_microphone(output: &str, why: &str) -> Self {
+        let line = Self::new(&Source::Everything, output, |n| format!("Listening to {n}, but not to you: {why}"));
+        Self { incomplete: true, ..line }
     }
 }
 
@@ -76,7 +87,7 @@ impl Line {
 impl<T: Into<String>> From<T> for Line {
     fn from(text: T) -> Self {
         let shown = text.into();
-        Self { logged: shown.clone(), shown }
+        Self { logged: shown.clone(), shown, incomplete: false }
     }
 }
 
@@ -112,6 +123,8 @@ pub struct Shared {
 pub struct Status {
     pub sample_rate: f32,
     pub listening: bool,
+    /// Listening, but not to all that was asked for.
+    pub incomplete: bool,
     /// One line about what is being listened to, or why nothing is.
     pub text: String,
 }
@@ -120,7 +133,7 @@ impl Shared {
     fn new(source: Source) -> Arc<Self> {
         Arc::new(Self {
             ring: Mutex::new(Ring { data: vec![[0.0; 2]; RING], pos: 0, last_write: None }),
-            status: Mutex::new(Status { sample_rate: 48_000.0, listening: false, text: String::new() }),
+            status: Mutex::new(Status { sample_rate: 48_000.0, listening: false, incomplete: false, text: String::new() }),
             source: Mutex::new(source),
             reopen: Mutex::new(false),
             reopen_signal: Condvar::new(),
@@ -222,7 +235,7 @@ fn run(shared: &Arc<Shared>) {
             Ok((open, sample_rate, line)) => (Some(open), sample_rate, line),
             Err(line) => (None, 48_000.0, line),
         };
-        let status = Status { sample_rate, listening: open.is_some(), text: line.shown };
+        let status = Status { sample_rate, listening: open.is_some(), incomplete: line.incomplete, text: line.shown };
         if status.text != last_text {
             log::info!("{}", line.logged);
             last_text.clone_from(&status.text);
@@ -320,5 +333,7 @@ mod tests {
         let source = Source::App { exe: "Secret.exe".into(), name: "Secret".into() };
         let line = Line::new(&source, source.name(), |n| format!("Listening to {n}"));
         assert_eq!((&*line.shown, &*line.logged), ("Listening to Secret", "Listening to one app"));
+        let line = Line::without_microphone("Secret", "there is none");
+        assert!(line.shown.contains("Secret") && !line.logged.contains("Secret"));
     }
 }

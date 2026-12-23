@@ -149,6 +149,7 @@ mod tests {
     fn the_source_survives_saving() {
         for source in [
             Source::Everything,
+            Source::EverythingAndVoice,
             Source::Input(crate::audio::Device { id: "wasapi:{0.0.1}".into(), name: "Microphone".into() }),
             Source::App { exe: "Spotify.exe".into(), name: "Spotify".into() },
         ] {

@@ -694,8 +694,12 @@ impl Screen {
             self.heard_anything = false;
         }
         let looked_at = now < self.hint_until || now - self.last_pointer < CURSOR_HIDES_AFTER;
-        if status.text.is_empty() || !looked_at || (status.listening && self.heard_anything) {
+        if status.text.is_empty() || !looked_at {
             return None;
+        }
+        if status.listening && self.heard_anything {
+            // Sound alone doesn't show that the microphone is missing, so say it, but only once.
+            return (status.incomplete && now < self.hint_until).then_some(status.text);
         }
         Some(if status.listening { format!("{}\nPlay something, or right-click for options", status.text) } else { status.text })
     }
@@ -925,6 +929,7 @@ fn source_menu(ui: &mut egui::Ui, source: &mut Source, available: &Available) {
     egui::ScrollArea::vertical().max_height((ui.ctx().content_rect().height() - 40.0).max(80.0)).show(ui, |ui| {
         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
         ui.selectable_value(source, Source::Everything, "Everything you hear");
+        ui.selectable_value(source, Source::EverythingAndVoice, "Everything you hear & say").on_hover_text("Adds your default microphone");
         if !available.ready {
             ui.weak("Looking for apps and devices…");
             return;

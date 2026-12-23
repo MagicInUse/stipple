@@ -95,13 +95,17 @@ report a problem.
 Right-click and open **Listen to**:
 
 - **Everything you hear** is the default.
+- **Everything you hear & say** adds your default microphone, so the picture also moves when you talk. It
+  ignores steady background noise. With a Bluetooth headset, using its microphone can make your music sound
+  worse. If it does, choose another default microphone in your system's sound settings.
 - **Only this app** follows one program and ignores the rest. Start playback first if it isn't
   listed. On Windows this needs Windows 10 version 2004 or later.
 - **Output device** stays with one set of speakers or headphones.
 - **Microphone or other input** reacts to a microphone or line in.
 
-Stipple never records or saves sound, and it sends nothing about what you play anywhere. The only thing
-it goes online for is a new version of itself, and only if you allow it.
+Stipple never records or saves sound, and it sends nothing about what you play or say anywhere. It only
+opens a microphone if you choose one of the entries that use it. The only thing it goes online for is a new
+version of itself, and only if you allow it.
 
 ## Updates
 
