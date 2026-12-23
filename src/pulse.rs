@@ -22,6 +22,7 @@ use pulseaudio::protocol::{
 
 use crate::apps::App;
 use crate::audio::{Available, Device, Line, Shared, Source};
+use crate::mix::{Mix, Voice};
 
 const RATE: u32 = 48_000;
 const FRAME: usize = 8;
@@ -29,7 +30,12 @@ const FRAME: usize = 8;
 const PIECE: u32 = RATE / 100;
 /// How long the capture thread sleeps at most before it looks whether it should stop.
 const TICK: Duration = Duration::from_millis(100);
+/// How far the streams of an app may be apart, in frames.
+const APP_WITHIN: usize = RATE as usize / 10;
+/// The same for the microphone and what is played. Their clocks differ, so sooner or later they are.
+const TOGETHER_WITHIN: usize = RATE as usize / 25;
 const ANSWER_WITHIN: Duration = Duration::from_secs(3);
+const REFUSED_WITHIN: Duration = Duration::from_millis(300);
 
 /// An open capture. Dropping it stops the sound coming in.
 pub struct Open {
@@ -57,12 +63,30 @@ pub fn open(shared: &Arc<Shared>, source: &Source) -> Result<(Open, f32, Line), 
     let mut server = Server::connect()?;
     let failed = |e: Problem| Line::new(source, source.name(), |n| format!("Can't listen to {n}: {e}"));
     server.subscribe().map_err(failed)?;
-    let (feed, name) = match source {
-        Source::Everything => {
+    let listening = |name: &str| Line::new(source, name, |n| format!("Listening to {n}"));
+    let (feed, line) = match source {
+        Source::Everything | Source::EverythingAndVoice => {
             let sink = server.default_sink().map_err(failed)?.ok_or("No audio output found")?;
             let name = label(sink.description.as_deref(), &sink.name);
-            server.record(sink.monitor_source_name.clone(), None).map_err(failed)?;
-            (Feed::Default(sink.name), name)
+            server.record_output(sink.monitor_source_name.clone()).map_err(failed)?;
+            if *source == Source::Everything {
+                (Feed::Default(sink.name), listening(&name))
+            } else {
+                let microphone = server.default_microphone().map_err(failed)?;
+                let (channel, line) = match &microphone {
+                    None => (None, Line::without_microphone(&name, "no microphone found")),
+                    Some(found) => match server.record_input(found.name.clone()) {
+                        Ok(channel) => {
+                            let both = format!("{name} and {}", label(found.description.as_deref(), &found.name));
+                            (Some(channel), listening(&both))
+                        }
+                        Err(Problem::Refused(e)) => (None, Line::without_microphone(&name, &e.to_string())),
+                        Err(e) => return Err(failed(e)),
+                    },
+                };
+                let talk = Talk { channel, voice: Voice::new(RATE as f32), mix: Mix::new(TOGETHER_WITHIN) };
+                (Feed::DefaultAndVoice { output: sink.name, microphone: microphone.map(|m| m.name), talk }, line)
+            }
         }
         Source::Output(device) | Source::Input(device) => {
             let missing = |e: Problem| match e {
@@ -72,18 +96,19 @@ pub fn open(shared: &Arc<Shared>, source: &Source) -> Result<(Open, f32, Line), 
                 e => failed(e),
             };
             let id = CString::new(device.id.as_str()).map_err(|e| e.to_string())?;
-            let from = if matches!(source, Source::Output(_)) {
-                server.sink(id).map_err(missing)?.monitor_source_name
+            if matches!(source, Source::Output(_)) {
+                let monitor = server.sink(id).map_err(missing)?.monitor_source_name;
+                server.record_output(monitor).map_err(failed)?;
             } else {
-                Some(server.source(id).map_err(missing)?.name)
-            };
-            server.record(from, None).map_err(failed)?;
-            (Feed::Device, device.name.clone())
+                let name = server.source(id).map_err(missing)?.name;
+                server.record_input(name).map_err(failed)?;
+            }
+            (Feed::Device, listening(&device.name))
         }
         Source::App { exe, name } => {
-            let mut streams = AppStreams { app: exe.clone(), mix: Mix::default(), channels: HashMap::new() };
+            let mut streams = AppStreams { app: exe.clone(), mix: Mix::new(APP_WITHIN), channels: HashMap::new() };
             streams.follow(&mut server).map_err(failed)?;
-            (Feed::App(streams), name.clone())
+            (Feed::App(streams), listening(name))
         }
     };
 
@@ -103,7 +128,7 @@ pub fn open(shared: &Arc<Shared>, source: &Source) -> Result<(Open, f32, Line), 
             }
         })
         .map_err(|e| e.to_string())?;
-    Ok((Open { stop, thread: Some(thread) }, RATE as f32, Line::new(source, &name, |n| format!("Listening to {n}"))))
+    Ok((Open { stop, thread: Some(thread) }, RATE as f32, line))
 }
 
 pub fn available() -> Available {
@@ -117,6 +142,8 @@ pub fn available() -> Available {
 enum Feed {
     /// The default output, by name.
     Default(CString),
+    /// The default output and microphone, by name.
+    DefaultAndVoice { output: CString, microphone: Option<CString>, talk: Talk },
     Device,
     App(AppStreams),
 }
@@ -131,6 +158,7 @@ fn capture(server: &mut Server, mut feed: Feed, shared: &Shared, stop: &AtomicBo
                     streams.mix.add(channel, &frames, Instant::now());
                     shared.write(streams.mix.take(Instant::now()).into_iter());
                 }
+                Feed::DefaultAndVoice { talk, .. } => shared.write(talk.add(channel, frames).into_iter()),
                 _ => shared.write(frames.into_iter()),
             },
             Message::Changed => {
@@ -139,6 +167,12 @@ fn capture(server: &mut Server, mut feed: Feed, shared: &Shared, stop: &AtomicBo
                 match &mut feed {
                     Feed::Default(name) => {
                         if server.default_sink()?.is_some_and(|now| now.name != *name) {
+                            return Ok(());
+                        }
+                    }
+                    Feed::DefaultAndVoice { output, microphone, .. } => {
+                        let moved = server.default_sink()?.is_some_and(|now| now.name != *output);
+                        if moved || server.default_microphone()?.map(|m| m.name) != *microphone {
                             return Ok(());
                         }
                     }
@@ -156,6 +190,26 @@ fn capture(server: &mut Server, mut feed: Feed, shared: &Shared, stop: &AtomicBo
         }
     }
     Ok(())
+}
+
+/// What the computer plays and the microphone, as they come in.
+struct Talk {
+    /// The microphone's.
+    channel: Option<u32>,
+    voice: Voice,
+    mix: Mix,
+}
+
+impl Talk {
+    fn add(&mut self, channel: u32, mut frames: Vec<[f32; 2]>) -> Vec<[f32; 2]> {
+        if Some(channel) == self.channel {
+            let heard = std::mem::take(&mut frames);
+            self.voice.pass(&heard, &mut frames);
+        }
+        let now = Instant::now();
+        self.mix.add(channel, &frames, now);
+        self.mix.take(now)
+    }
 }
 
 /// The streams one app is playing right now. A browser has one for every tab with sound.
@@ -181,7 +235,7 @@ impl AppStreams {
             if self.channels.contains_key(&stream) {
                 continue;
             }
-            match server.record(None, Some(stream)) {
+            match server.record_stream(stream) {
                 Ok(channel) => {
                     self.channels.insert(stream, channel);
                 }
@@ -196,46 +250,6 @@ impl AppStreams {
     fn forget(&mut self, channel: u32) {
         self.channels.retain(|_, c| *c != channel);
         self.mix.remove(channel);
-    }
-}
-
-/// Adds up streams that arrive separately.
-#[derive(Default)]
-struct Mix {
-    waiting: HashMap<u32, (VecDeque<[f32; 2]>, Instant)>,
-}
-
-impl Mix {
-    /// A stream that has been quiet for this long doesn't hold up the others.
-    const PATIENCE: Duration = Duration::from_millis(60);
-    /// Streams start at different times; more than this much waiting is dropped.
-    const MOST: usize = RATE as usize / 10;
-
-    fn add(&mut self, channel: u32, frames: &[[f32; 2]], now: Instant) {
-        let (queue, heard) = self.waiting.entry(channel).or_insert_with(|| (VecDeque::new(), now));
-        *heard = now;
-        queue.extend(frames);
-        let extra = queue.len().saturating_sub(Self::MOST);
-        queue.drain(..extra);
-    }
-
-    /// What every stream that is still playing has delivered by now.
-    fn take(&mut self, now: Instant) -> Vec<[f32; 2]> {
-        self.waiting.retain(|_, (queue, heard)| !queue.is_empty() || now - *heard < Self::PATIENCE);
-        let active = self.waiting.values().filter(|(_, heard)| now - *heard < Self::PATIENCE);
-        let ready = active.map(|(queue, _)| queue.len()).min().unwrap_or(0);
-        let mut sum = vec![[0.0; 2]; ready];
-        for (queue, _) in self.waiting.values_mut() {
-            for (out, frame) in sum.iter_mut().zip(queue.drain(..ready.min(queue.len()))) {
-                out[0] += frame[0];
-                out[1] += frame[1];
-            }
-        }
-        sum
-    }
-
-    fn remove(&mut self, channel: u32) {
-        self.waiting.remove(&channel);
     }
 }
 
@@ -357,14 +371,18 @@ impl Server {
 
     /// Sends a command and waits for the packet that answers it.
     fn answer(&mut self, command: Command) -> Result<Vec<u8>, Problem> {
+        self.answer_within(command, ANSWER_WITHIN)?.ok_or_else(|| Problem::Lost("no answer".into()))
+    }
+
+    /// The same, but None if there is no answer in time.
+    fn answer_within(&mut self, command: Command, wait: Duration) -> Result<Option<Vec<u8>>, Problem> {
         let sequence = self.send(&command)?;
-        let until = Instant::now() + ANSWER_WITHIN;
+        let until = Instant::now() + wait;
         loop {
-            let left = until.saturating_duration_since(Instant::now());
-            let packet = self.packet(left)?.ok_or_else(|| Problem::Lost("no answer".into()))?;
+            let Some(packet) = self.packet(until.saturating_duration_since(Instant::now()))? else { return Ok(None) };
             if packet.channel == u32::MAX {
                 match self.read_command(&packet.bytes) {
-                    Some((n, Command::Reply)) if n == sequence => return Ok(packet.bytes),
+                    Some((n, Command::Reply)) if n == sequence => return Ok(Some(packet.bytes)),
                     Some((n, Command::Error(e))) if n == sequence => return Err(Problem::Refused(e)),
                     _ => {}
                 }
@@ -390,6 +408,8 @@ impl Server {
         match self.read_command(&packet.bytes)?.1 {
             Command::SubscribeEvent(_) => Some(Message::Changed),
             Command::RecordStreamKilled(channel) => Some(Message::Ended(channel)),
+            // Only a recording of a sleeping output is still waiting for its answer.
+            Command::Error(_) => Some(Message::Ended(u32::MAX)),
             _ => None,
         }
     }
@@ -442,6 +462,16 @@ impl Server {
         }
     }
 
+    fn default_microphone(&mut self) -> Result<Option<SourceInfo>, Problem> {
+        let Some(name) = self.ask::<ServerInfo>(Command::GetServerInfo)?.default_source_name else { return Ok(None) };
+        match self.source(name) {
+            // Without a microphone the default is a copy of an output.
+            Ok(source) => Ok(Some(source).filter(|s| s.monitor_of_sink_name.is_none())),
+            Err(Problem::Refused(_)) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
     fn sink(&mut self, name: CString) -> Result<SinkInfo, Problem> {
         self.ask(Command::GetSinkInfo(GetSinkInfo { index: None, name: Some(name) }))
     }
@@ -455,12 +485,30 @@ impl Server {
         self.ask::<SinkInputInfoList>(Command::GetSinkInputInfoList)
     }
 
-    /// Starts recording a source, or only what one playing stream adds to its output.
-    fn record(&mut self, source: Option<CString>, only: Option<u32>) -> Result<u32, Problem> {
+    /// Starts recording everything on an output, given the name of its copy.
+    fn record_output(&mut self, name: Option<CString>) -> Result<(), Problem> {
+        // PipeWire answers only once the output is awake, which can take until the next song. The sound
+        // then comes by itself. A refusal is there at once.
+        self.answer_within(self.recording(name, None, true), REFUSED_WITHIN).map(drop)
+    }
+
+    /// Starts recording what one playing stream adds to its output.
+    fn record_stream(&mut self, stream: u32) -> Result<u32, Problem> {
+        Ok(self.ask::<CreateRecordStreamReply>(self.recording(None, Some(stream), true))?.channel)
+    }
+
+    /// Starts recording a microphone. It has to stay awake for us, as nobody else may be using it.
+    fn record_input(&mut self, name: CString) -> Result<u32, Problem> {
+        Ok(self.ask::<CreateRecordStreamReply>(self.recording(Some(name), None, false))?.channel)
+    }
+
+    fn recording(&self, source: Option<CString>, only: Option<u32>, may_sleep: bool) -> Command {
         let mut about = Props::new();
         about.set(Prop::MediaName, c"Visualizer");
-        // PipeWire's way to let the sound hardware sleep when nothing plays. We run all day.
-        about.set_bytes(c"node.passive", c"true".to_bytes_with_nul());
+        if may_sleep {
+            // PipeWire's way to let the sound hardware sleep when nothing plays. We run all day.
+            about.set_bytes(c"node.passive", c"true".to_bytes_with_nul());
+        }
         let params = RecordStreamParams {
             sample_spec: SampleSpec { format: SampleFormat::Float32Le, channels: 2, sample_rate: RATE },
             channel_map: ChannelMap::stereo(),
@@ -470,7 +518,7 @@ impl Server {
             flags: StreamFlags {
                 adjust_latency: true,
                 // PulseAudio's way to let the sound hardware sleep.
-                no_inhibit_auto_suspend: true,
+                no_inhibit_auto_suspend: may_sleep,
                 // Another program's choice of input must not become ours.
                 no_move: true,
                 ..Default::default()
@@ -479,7 +527,7 @@ impl Server {
             props: about,
             ..Default::default()
         };
-        Ok(self.ask::<CreateRecordStreamReply>(Command::CreateRecordStream(params))?.channel)
+        Command::CreateRecordStream(params)
     }
 
     fn stop_recording(&mut self, channel: u32) -> Result<(), Problem> {
@@ -560,30 +608,6 @@ mod tests {
     }
 
     #[test]
-    fn streams_are_added_up() {
-        let now = Instant::now();
-        let mut mix = Mix::default();
-        mix.add(1, &[[0.25, 0.0]; 10], now);
-        assert_eq!(mix.take(now), vec![[0.25, 0.0]; 10]);
-        mix.add(1, &[[0.25, 0.0]; 10], now);
-        mix.add(2, &[[0.5, 1.0]; 4], now);
-        assert_eq!(mix.take(now), vec![[0.75, 1.0]; 4]);
-        mix.add(2, &[[0.5, 1.0]; 6], now);
-        assert_eq!(mix.take(now), vec![[0.75, 1.0]; 6]);
-    }
-
-    #[test]
-    fn a_silent_stream_does_not_hold_up_the_others() {
-        let start = Instant::now();
-        let mut mix = Mix::default();
-        mix.add(1, &[[1.0; 2]; 2], start);
-        assert_eq!(mix.take(start).len(), 2);
-        let later = start + Mix::PATIENCE;
-        mix.add(2, &[[0.5; 2]; 8], later);
-        assert_eq!(mix.take(later), vec![[0.5; 2]; 8]);
-    }
-
-    #[test]
     fn packets_are_split_only_when_complete() {
         let mut whole = Vec::new();
         protocol::write_command_message(&mut whole, 7, &Command::GetServerInfo, 35).unwrap();
@@ -619,7 +643,8 @@ mod tests {
             }
         }
 
-        /// Plays a tone into a silent output, pretending to be `app`.
+        /// Plays a tone into a silent output, pretending to be `app`. It begins with a moment of silence,
+        /// because a microphone takes what it hears first for the background.
         fn play(app: &str, pitch: f32, output: &str) -> Player {
             let mut child = std::process::Command::new("pacat")
                 .args(["--playback", "--raw", "--format=float32le", "--rate=48000", "--channels=2", "--latency-msec=50"])
@@ -633,7 +658,7 @@ mod tests {
             std::thread::spawn(move || {
                 let wave = |i: u32| 0.4 * (std::f32::consts::TAU * pitch * (i % RATE) as f32 / RATE as f32).sin();
                 for i in 0.. {
-                    let sample = wave(i).to_le_bytes();
+                    let sample = if i < RATE / 3 { 0.0 } else { wave(i) }.to_le_bytes();
                     if input.write_all(&[sample, sample].concat()).is_err() {
                         break;
                     }
@@ -655,6 +680,7 @@ mod tests {
             })
         }
 
+        #[track_caller]
         fn expect(shared: &Shared, low: bool, high: bool) {
             let mut last = [0.0; 2];
             // Wait for it, then make sure it stays that way.
@@ -688,6 +714,59 @@ mod tests {
             expect(&shared, false, true);
             drop(high);
             expect(&shared, false, false);
+        }
+
+        /// Needs a pretend microphone as well, which picks up what is played to `room`:
+        /// `pactl load-module module-null-sink sink_name=room` and
+        /// `pactl load-module module-remap-source source_name=mic master=room.monitor`.
+        #[test]
+        #[ignore]
+        fn the_microphone_joins_in() {
+            pactl(&["set-default-sink", "quiet_a"]);
+            pactl(&["set-default-source", "mic"]);
+            let shared = crate::audio::start(Source::EverythingAndVoice);
+            expect(&shared, false, false);
+            assert!(!shared.status().incomplete, "{:?}", shared.status());
+            let voice = play("somebody", HIGH, "room");
+            expect(&shared, false, true);
+            let music = play("alpha", LOW, "quiet_a");
+            expect(&shared, true, true);
+            drop(voice);
+            expect(&shared, true, false);
+            drop(music);
+            expect(&shared, false, false);
+
+            // A microphone must not be put to sleep while we listen to it.
+            std::thread::sleep(Duration::from_secs(8));
+            let voice = play("somebody", HIGH, "room");
+            expect(&shared, false, true);
+
+            // Without one, the computer is still heard, and a new one is picked up.
+            pactl(&["set-default-source", "quiet_b.monitor"]);
+            let _music = play("alpha", LOW, "quiet_a");
+            expect(&shared, true, false);
+            assert!(shared.status().incomplete, "{:?}", shared.status());
+            drop(voice);
+            pactl(&["set-default-source", "mic"]);
+            expect(&shared, true, false);
+            let _voice = play("somebody", HIGH, "room");
+            expect(&shared, true, true);
+
+            shared.listen_to(Source::Input(Device { id: "mic".into(), name: "Mic".into() }));
+            expect(&shared, false, true);
+        }
+
+        /// Outputs go to sleep after a few seconds without sound.
+        #[test]
+        #[ignore]
+        fn a_sleeping_output_can_be_listened_to() {
+            pactl(&["set-default-sink", "quiet_a"]);
+            std::thread::sleep(Duration::from_secs(7));
+            let shared = crate::audio::start(Source::Everything);
+            std::thread::sleep(Duration::from_secs(1));
+            assert!(shared.status().listening, "{:?}", shared.status());
+            let _low = play("alpha", LOW, "quiet_a");
+            expect(&shared, true, false);
         }
 
         #[test]

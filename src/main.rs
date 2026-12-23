@@ -9,6 +9,7 @@ mod devices;
 mod gpu;
 #[cfg(target_os = "linux")]
 mod linux;
+mod mix;
 mod offline;
 mod platform;
 #[cfg(target_os = "linux")]
