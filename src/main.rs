@@ -4,9 +4,15 @@ mod analysis;
 mod app;
 mod apps;
 mod audio;
+#[cfg(not(target_os = "linux"))]
+mod devices;
 mod gpu;
+#[cfg(target_os = "linux")]
+mod linux;
 mod offline;
 mod platform;
+#[cfg(target_os = "linux")]
+mod pulse;
 mod scenes;
 mod settings;
 

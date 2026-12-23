@@ -32,6 +32,8 @@ pub struct Frame {
 pub struct Gpu {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
+    /// The processor does all the drawing, so go easy on it.
+    pub software: bool,
 }
 
 pub struct Renderer {
@@ -56,7 +58,7 @@ struct Pictures {
     newest: usize,
 }
 
-/// Backends to try in order. STIPPLE_BACKEND=vulkan or dx12 forces one.
+/// Backends to try in order. STIPPLE_BACKEND=vulkan, dx12 or gl forces one.
 ///
 /// DX12 goes first on Windows because trying Vulkan is not safe there: wgpu 30.0.2 creates an
 /// empty descriptor pool for every device, and Intel drivers from before Vulkan 1.3.215 crash
@@ -65,14 +67,20 @@ pub fn backends() -> Vec<wgpu::Backends> {
     match std::env::var("STIPPLE_BACKEND").as_deref() {
         Ok("vulkan") => vec![wgpu::Backends::VULKAN],
         Ok("dx12") => vec![wgpu::Backends::DX12],
+        Ok("gl") => vec![wgpu::Backends::GL],
+        _ if cfg!(target_os = "linux") => vec![wgpu::Backends::VULKAN, wgpu::Backends::GL],
         _ if cfg!(windows) => vec![wgpu::Backends::DX12, wgpu::Backends::VULKAN],
         _ => vec![wgpu::Backends::all()],
     }
 }
 
-pub fn instance(backends: wgpu::Backends) -> wgpu::Instance {
+/// OpenGL has to know the display it will draw to.
+pub fn instance(backends: wgpu::Backends, display: Option<winit::event_loop::OwnedDisplayHandle>) -> wgpu::Instance {
     let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
     descriptor.backends = backends;
+    if let Some(display) = display {
+        descriptor = descriptor.with_display_handle(Box::new(display));
+    }
     wgpu::Instance::new(descriptor)
 }
 
@@ -98,7 +106,8 @@ impl Gpu {
             ..Default::default()
         }))
         .map_err(|e| format!("could not start the graphics device: {e}"))?;
-        Ok((Self { device, queue }, adapter))
+        let software = adapter.get_info().device_type == wgpu::DeviceType::Cpu;
+        Ok((Self { device, queue, software }, adapter))
     }
 }
 

@@ -4,9 +4,9 @@
 
 # Stipple
 
-**A music visualizer for Windows that reacts to anything your PC plays.**
+**A music visualizer for Windows and Linux that reacts to anything your PC plays.**
 
-[**Download for Windows**](https://github.com/MagicInUse/stipple/releases/latest/download/Stipple-windows.zip) · free, no account, no install
+[**Download for Windows**](https://github.com/MagicInUse/stipple/releases/latest/download/Stipple-windows.zip) · [**Download for Linux**](https://github.com/MagicInUse/stipple/releases/latest/download/Stipple-linux-x86_64.tar.gz) · free, no account, no install
 
 <sub>by <a href="https://magicapps.dev">MagicApps</a></sub>
 
@@ -43,6 +43,8 @@ are 13 scenes in all.
 
 ## Get started
 
+### Windows
+
 1. [Download the zip](https://github.com/MagicInUse/stipple/releases/latest/download/Stipple-windows.zip) and unzip it anywhere.
 2. Run `Stipple.exe` and play some music.
 3. Right-click the picture for scenes and settings.
@@ -52,6 +54,19 @@ It needs 64-bit Windows 10 or 11.
 Stipple isn't code-signed, so Windows may say it protected your PC the first time you run it. If you
 downloaded it from this page, choose **More info**, then **Run anyway**. The download is built from
 this source code by [GitHub Actions](.github/workflows/build.yml).
+
+### Linux
+
+1. [Download the archive](https://github.com/MagicInUse/stipple/releases/latest/download/Stipple-linux-x86_64.tar.gz) and unpack it anywhere.
+2. Run `./stipple` in the unpacked folder and play some music.
+3. Right-click the picture for scenes and settings.
+
+Run `./install.sh` if you want Stipple in your app menu. It only adds files to your home folder, and
+`./install.sh --remove` takes them out again.
+
+It needs a 64-bit Intel or AMD PC, a desktop from about 2019 or later (glibc 2.28), PipeWire or
+PulseAudio for sound, and a graphics driver with Vulkan or OpenGL. On Wayland it runs through XWayland,
+which the common desktops include.
 
 ## Controls
 
@@ -63,8 +78,8 @@ this source code by [GitHub Actions](.github/workflows/build.yml).
 | Jump to a random scene | Space |
 | Move the window | Drag the picture |
 
-The menu can also change scenes on a timer, hide the title bar, keep Stipple on top, start it with
-Windows and limit the frame rate.
+The menu can also change scenes on a timer, hide the title bar, keep Stipple on top, start it when
+you log in and limit the frame rate.
 
 ## Choose what it listens to
 
@@ -72,7 +87,7 @@ Right-click and open **Listen to**:
 
 - **Everything you hear** is the default.
 - **Only this app** follows one program and ignores the rest. Start playback first if it isn't
-  listed. This needs Windows 10 version 2004 or later.
+  listed. On Windows this needs Windows 10 version 2004 or later.
 - **Output device** stays with one set of speakers or headphones.
 - **Microphone or other input** reacts to a microphone or line in.
 
@@ -84,23 +99,24 @@ Stipple never records or saves sound, and it doesn't connect to the internet.
   Iris Xe graphics.
 - It fades to black and stops drawing after a few seconds of silence, and wakes up with the music.
 - It pauses while other windows cover it. If you capture Stipple in OBS from behind other windows,
-  turn off **Pause when covered** in the menu.
+  turn off **Pause when covered** in the menu. On Wayland it only notices other XWayland windows.
 
 ## If something goes wrong
 
-Stipple is new and has been tested on only one PC so far, so reports from other hardware are welcome.
+Stipple is new. The Windows version has been tested on only one PC so far, and the Linux version only
+on virtual screens without a graphics card, so reports from other hardware are welcome.
 
-Settings and a log are in `%APPDATA%\Stipple`. If the picture is broken or the app closes at
-startup, set the environment variable `STIPPLE_BACKEND` to `dx12` or `vulkan` to force one way of
-drawing. If that doesn't help, [open an issue](https://github.com/MagicInUse/stipple/issues) and
+Settings and a log are in `%APPDATA%\Stipple` on Windows and `~/.config/stipple` on Linux. If the picture is broken or the app closes at
+startup, set the environment variable `STIPPLE_BACKEND` to `dx12` (Windows), `gl` (Linux) or `vulkan` to
+force one way of drawing. If that doesn't help, [open an issue](https://github.com/MagicInUse/stipple/issues) and
 attach `stipple.log`. The log can include the names of your audio devices and apps.
 
 <details>
 <summary><b>Build it yourself</b></summary>
 
-Stipple is written in Rust. On Windows, run `cargo build --release`.
+Stipple is written in Rust. Run `cargo build --release` on Windows or Linux.
 
-From Linux, install `mingw-w64`, run `rustup target add x86_64-pc-windows-gnu`, then
+To build the Windows version on Linux, install `mingw-w64`, run `rustup target add x86_64-pc-windows-gnu`, then
 `cargo build --release --target x86_64-pc-windows-gnu`.
 
 `stipple --demo` plays a silent built-in track to the visuals, which helps when working on scenes.

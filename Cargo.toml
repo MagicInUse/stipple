@@ -1,6 +1,6 @@
 [package]
 name = "stipple"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 description = "An always-on music visualizer that listens to whatever your computer is playing"
 license = "MIT"
@@ -9,7 +9,6 @@ publish = false
 
 [dependencies]
 bytemuck = { version = "1.25", features = ["derive"] }
-cpal = "0.18"
 egui = { version = "0.38", default-features = false, features = ["default_fonts"] }
 egui-winit = { version = "0.38", default-features = false, features = ["x11"] }
 egui-wgpu = { version = "0.38", default-features = false }
@@ -34,6 +33,17 @@ windows-sys = { version = "0.61", features = [
 ] }
 wasapi = "0.28"
 winreg = "0.56"
+
+# Linux talks to the sound server itself: cpal can neither follow what plays nor a single app there.
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+cpal = "0.18"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+png = "0.18"
+pulseaudio = "0.3"
+wgpu = { version = "30", default-features = false, features = ["gles"] }
+x11rb = { version = "0.13", features = ["shape"] }
+zbus = { version = "6", default-features = false, features = ["default-rt"] }
 
 [build-dependencies]
 winresource = "0.1"

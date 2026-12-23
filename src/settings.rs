@@ -86,15 +86,17 @@ fn known_scene<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Scene, D::Er
     Ok(serde_json::from_value(value).unwrap_or(Settings::default().scene))
 }
 
+/// The folder programs keep their settings in.
+pub fn config_home() -> Option<PathBuf> {
+    if cfg!(windows) {
+        return std::env::var_os("APPDATA").map(PathBuf::from);
+    }
+    let set = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).filter(|p| p.is_absolute());
+    set.or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+}
+
 pub fn folder() -> Option<PathBuf> {
-    let base = if cfg!(windows) {
-        std::env::var_os("APPDATA").map(PathBuf::from)
-    } else {
-        std::env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
-    };
-    base.map(|b| b.join("Stipple"))
+    Some(config_home()?.join(if cfg!(target_os = "linux") { "stipple" } else { "Stipple" }))
 }
 
 impl Settings {
