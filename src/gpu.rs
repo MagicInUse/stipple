@@ -37,6 +37,8 @@ pub struct Gpu {
     pub queue: wgpu::Queue,
     /// The processor does all the drawing, so go easy on it.
     pub software: bool,
+    /// What it draws with, to go back to after a loss.
+    pub backend: wgpu::Backends,
     lost: Arc<AtomicBool>,
 }
 
@@ -138,8 +140,9 @@ impl Gpu {
                 }
             })
         });
-        let software = adapter.get_info().device_type == wgpu::DeviceType::Cpu;
-        Ok((Self { device, queue, software, lost }, adapter))
+        let info = adapter.get_info();
+        let (software, backend) = (info.device_type == wgpu::DeviceType::Cpu, info.backend.into());
+        Ok((Self { device, queue, software, backend, lost }, adapter))
     }
 }
 

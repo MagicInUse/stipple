@@ -46,6 +46,8 @@ const RECOVER_EVERY_LATER: Duration = Duration::from_secs(60);
 /// driver then, and each time can freeze the whole screen for seconds, so it doesn't go on forever.
 const STEADY_AFTER: Duration = Duration::from_secs(120);
 const LOSSES_IN_A_ROW: u32 = 3;
+/// How often to try with the same window before opening a new one.
+const TRIES_PER_WINDOW: u32 = 3;
 
 const SHUFFLE: [(u32, &str); 6] =
     [(0, "Off"), (30, "Every 30 seconds"), (60, "Every minute"), (180, "Every 3 minutes"), (600, "Every 10 minutes"), (1800, "Every 30 minutes")];
@@ -81,13 +83,12 @@ struct Screen {
     samples: Vec<[f32; 2]>,
     audio: Analysis,
     stage: Stage,
-    renderer: Renderer,
     egui: egui_winit::State,
-    egui_renderer: egui_wgpu::Renderer,
     /// None while waiting for the graphics driver to come back.
-    surface: Option<wgpu::Surface<'static>>,
+    graphics: Option<Graphics>,
     config: wgpu::SurfaceConfiguration,
-    gpu: Gpu,
+    software: bool,
+    backend: wgpu::Backends,
     window: Arc<Window>,
 
     last_frame: Instant,
@@ -154,8 +155,9 @@ impl ApplicationHandler for App {
         }
     }
 
-    fn window_event(&mut self, events: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
+    fn window_event(&mut self, events: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
         if let Some(screen) = &mut self.screen
+            && screen.window.id() == id
             && screen.on_event(event)
         {
             events.exit();
@@ -195,14 +197,22 @@ fn level(on_top: bool) -> WindowLevel {
     if on_top { WindowLevel::AlwaysOnTop } else { WindowLevel::Normal }
 }
 
-type Graphics = (wgpu::Surface<'static>, wgpu::SurfaceConfiguration, Gpu, Renderer);
+/// Everything that is made with the graphics device. After a loss all of it has to go before a new
+/// device can draw to the same window: Windows only frees the window when nothing is left that
+/// refers to the old pictures in it.
+struct Graphics {
+    surface: wgpu::Surface<'static>,
+    renderer: Renderer,
+    egui_renderer: egui_wgpu::Renderer,
+    gpu: Gpu,
+}
 
 fn start_graphics(
     events: &ActiveEventLoop,
     window: &Arc<Window>,
     backends: wgpu::Backends,
     software: bool,
-) -> Result<Graphics, String> {
+) -> Result<(Graphics, wgpu::SurfaceConfiguration), String> {
     let instance = gpu::instance(backends, Some(events.owned_display_handle()));
     let surface = instance.create_surface(window.clone()).map_err(|e| e.to_string())?;
     let (gpu, adapter) = Gpu::new(&instance, Some(&surface))?;
@@ -224,14 +234,19 @@ fn start_graphics(
     let internal = gpu.device.push_error_scope(wgpu::ErrorFilter::Internal);
     surface.configure(&gpu.device, &config);
     let renderer = Renderer::new(&gpu, config.format);
+    // This one ends the program if it can't fill its buffers.
+    if gpu.is_lost() {
+        return Err("the graphics device was lost right away".into());
+    }
+    let egui_renderer = egui_wgpu::Renderer::new(&gpu.device, config.format, Default::default());
     let errors = [pollster::block_on(internal.pop()), pollster::block_on(scope.pop())];
     if let Some(error) = errors.into_iter().flatten().next() {
         return Err(error.to_string());
     }
     if gpu.is_lost() {
-        return Err("the graphics device was lost right away".into());
+        return Err("the graphics device was lost soon".into());
     }
-    Ok((surface, config, gpu, renderer))
+    Ok((Graphics { surface, renderer, egui_renderer, gpu }, config))
 }
 
 /// Whether to accept drawing in software, for each round of trying.
@@ -240,10 +255,15 @@ fn start_graphics(
 /// the graphics chip. That is only better than nothing.
 const ROUNDS: &[bool] = if cfg!(target_os = "linux") { &[false, true] } else { &[true] };
 
-fn find_graphics(events: &ActiveEventLoop, window: &Arc<Window>, rounds: &[bool]) -> Result<Graphics, String> {
+fn find_graphics(
+    events: &ActiveEventLoop,
+    window: &Arc<Window>,
+    backends: &[wgpu::Backends],
+    rounds: &[bool],
+) -> Result<(Graphics, wgpu::SurfaceConfiguration), String> {
     let mut problems = Vec::new();
     for &software in rounds {
-        for backends in gpu::backends() {
+        for &backends in backends {
             match start_graphics(events, window, backends, software) {
                 Ok(graphics) => return Ok(graphics),
                 Err(e) => {
@@ -256,59 +276,59 @@ fn find_graphics(events: &ActiveEventLoop, window: &Arc<Window>, rounds: &[bool]
     Err(problems.join("\n"))
 }
 
-/// What draws the menu and the messages.
-fn start_interface(
-    window: &Window,
-    gpu: &Gpu,
-    config: &wgpu::SurfaceConfiguration,
-) -> (egui_winit::State, egui_wgpu::Renderer) {
+/// The menu and the messages.
+fn start_interface(window: &Window, gpu: &Gpu) -> egui_winit::State {
     let context = egui::Context::default();
     context.set_theme(egui::Theme::Dark);
-    let egui = egui_winit::State::new(
+    egui_winit::State::new(
         context,
         ViewportId::ROOT,
         window,
         Some(window.scale_factor() as f32),
         None,
         Some(gpu.device.limits().max_texture_dimension_2d as usize),
-    );
-    (egui, egui_wgpu::Renderer::new(&gpu.device, config.format, Default::default()))
+    )
+}
+
+/// A window as it was left, not shown yet.
+fn make_window(events: &ActiveEventLoop, settings: &Settings) -> Result<Arc<Window>, String> {
+    let mut attributes = Window::default_attributes()
+        .with_title("Stipple")
+        .with_window_icon(platform::window_icon())
+        .with_inner_size(PhysicalSize::new(settings.size[0], settings.size[1]))
+        .with_min_inner_size(PhysicalSize::new(160, 90))
+        .with_decorations(settings.title_bar)
+        .with_window_level(level(settings.always_on_top))
+        .with_theme(Some(winit::window::Theme::Dark))
+        .with_visible(false);
+    #[cfg(target_os = "linux")]
+    {
+        use winit::platform::x11::WindowAttributesExtX11;
+        attributes = attributes.with_name(crate::linux::ID, crate::linux::ID);
+    }
+    // Only go back to a spot that is still on a connected monitor.
+    let on_a_monitor = |[x, y]: [i32; 2]| {
+        events.available_monitors().any(|m| {
+            let (p, s) = (m.position(), m.size());
+            x + 80 > p.x && x < p.x + s.width as i32 - 40 && y + 10 > p.y && y < p.y + s.height as i32 - 40
+        })
+    };
+    if let Some(p) = settings.position.filter(|&p| on_a_monitor(p)) {
+        attributes = attributes.with_position(PhysicalPosition::new(p[0], p[1]));
+    }
+    let window = Arc::new(events.create_window(attributes).map_err(|e| e.to_string())?);
+    if settings.fullscreen {
+        window.set_fullscreen(Some(Fullscreen::Borderless(None)));
+    }
+    Ok(window)
 }
 
 impl Screen {
     fn open(events: &ActiveEventLoop, demo: bool) -> Result<Self, String> {
         let settings = Settings::load();
-        let mut attributes = Window::default_attributes()
-            .with_title("Stipple")
-            .with_window_icon(platform::window_icon())
-            .with_inner_size(PhysicalSize::new(settings.size[0], settings.size[1]))
-            .with_min_inner_size(PhysicalSize::new(160, 90))
-            .with_decorations(settings.title_bar)
-            .with_window_level(level(settings.always_on_top))
-            .with_theme(Some(winit::window::Theme::Dark))
-            .with_visible(false);
-        #[cfg(target_os = "linux")]
-        {
-            use winit::platform::x11::WindowAttributesExtX11;
-            attributes = attributes.with_name(crate::linux::ID, crate::linux::ID);
-        }
-        // Only go back to a spot that is still on a connected monitor.
-        let on_a_monitor = |[x, y]: [i32; 2]| {
-            events.available_monitors().any(|m| {
-                let (p, s) = (m.position(), m.size());
-                x + 80 > p.x && x < p.x + s.width as i32 - 40 && y + 10 > p.y && y < p.y + s.height as i32 - 40
-            })
-        };
-        if let Some(p) = settings.position.filter(|&p| on_a_monitor(p)) {
-            attributes = attributes.with_position(PhysicalPosition::new(p[0], p[1]));
-        }
-        let window = Arc::new(events.create_window(attributes).map_err(|e| e.to_string())?);
-        if settings.fullscreen {
-            window.set_fullscreen(Some(Fullscreen::Borderless(None)));
-        }
-
-        let (surface, config, gpu, renderer) = find_graphics(events, &window, ROUNDS)?;
-        let (egui, egui_renderer) = start_interface(&window, &gpu, &config);
+        let window = make_window(events, &settings)?;
+        let (graphics, config) = find_graphics(events, &window, &gpu::backends(), ROUNDS)?;
+        let egui = start_interface(&window, &graphics.gpu);
         window.set_visible(true);
 
         let now = Instant::now();
@@ -321,12 +341,11 @@ impl Screen {
             settings,
             samples: vec![[0.0; 2]; HISTORY],
             audio: Analysis::new(),
-            renderer,
             egui,
-            egui_renderer,
-            surface: Some(surface),
+            software: graphics.gpu.software,
+            backend: graphics.gpu.backend,
+            graphics: Some(graphics),
             config,
-            gpu,
             window,
             last_frame: now,
             next_frame: now,
@@ -370,8 +389,8 @@ impl Screen {
                 if !self.minimized {
                     self.config.width = size.width;
                     self.config.height = size.height;
-                    if let Some(surface) = &self.surface {
-                        surface.configure(&self.gpu.device, &self.config);
+                    if let Some(graphics) = &self.graphics {
+                        graphics.surface.configure(&graphics.gpu.device, &self.config);
                     }
                     self.remember_window();
                     self.next_frame = Instant::now();
@@ -505,11 +524,10 @@ impl Screen {
     /// Starts the graphics afresh after the driver restarted or was updated, which can take a while.
     fn recover(&mut self, events: &ActiveEventLoop) -> Result<(), String> {
         let now = Instant::now();
-        if !self.gpu.is_lost() || now < self.recover_at {
+        if !self.is_lost() || now < self.recover_at {
             return Ok(());
         }
-        // The window has room for only one surface, so the old one goes first.
-        if self.surface.take().is_some() {
+        if self.graphics.take().is_some() {
             self.losses = if now - self.graphics_since < STEADY_AFTER { self.losses + 1 } else { 1 };
             self.recover_tries = 0;
             log::warn!("the graphics device was lost");
@@ -525,11 +543,16 @@ impl Screen {
         }
         // While a driver is replaced there is only drawing in software. Wait for the real thing
         // rather than being stuck with that.
-        let rounds = if self.gpu.software { ROUNDS } else { &[false] };
-        match find_graphics(events, &self.window, rounds) {
-            Ok((surface, config, gpu, renderer)) => {
-                (self.egui, self.egui_renderer) = start_interface(&self.window, &gpu, &config);
-                (self.surface, self.config, self.gpu, self.renderer) = (Some(surface), config, gpu, renderer);
+        // Another way of drawing is no choice either: it may be one that crashes here.
+        let rounds = if self.software { ROUNDS } else { &[false] };
+        if self.recover_tries == TRIES_PER_WINDOW {
+            self.replace_window(events)?;
+        }
+        match find_graphics(events, &self.window, &[self.backend], rounds) {
+            Ok((graphics, config)) => {
+                self.egui = start_interface(&self.window, &graphics.gpu);
+                self.software = graphics.gpu.software;
+                (self.graphics, self.config) = (Some(graphics), config);
                 self.menu_open = false;
                 self.ui_visible = true;
                 self.graphics_since = now;
@@ -545,10 +568,32 @@ impl Screen {
         Ok(())
     }
 
+    fn is_lost(&self) -> bool {
+        self.graphics.as_ref().is_none_or(|g| g.gpu.is_lost())
+    }
+
+    /// The old window may stay taken by the lost device. A new one never is.
+    fn replace_window(&mut self, events: &ActiveEventLoop) -> Result<(), String> {
+        log::info!("the graphics can't come back in this window, so here is a new one");
+        self.remember_window();
+        let window = make_window(events, &self.settings)?;
+        if self.settings.fullscreen {
+            window.set_fullscreen(Some(Fullscreen::Borderless(self.window.current_monitor())));
+        }
+        window.set_maximized(self.window.is_maximized());
+        window.set_visible(true);
+        if self.minimized {
+            window.set_minimized(true);
+        }
+        self.window = window;
+        self.cursor_shown = true;
+        Ok(())
+    }
+
     /// Returns true when the program should end.
     fn redraw(&mut self) -> bool {
         let now = Instant::now();
-        if self.gpu.is_lost() {
+        if self.is_lost() {
             self.next_frame = self.recover_at;
             return false;
         }
@@ -610,7 +655,7 @@ impl Screen {
     }
 
     fn quality(&self) -> Quality {
-        if self.gpu.software { Quality::Saver } else { self.settings.quality }
+        if self.software { Quality::Saver } else { self.settings.quality }
     }
 
     fn schedule(&mut self, now: Instant, asleep: bool) {
@@ -676,16 +721,17 @@ impl Screen {
 
     fn draw(&mut self, dt: f32, needs_ui: bool) -> bool {
         use wgpu::CurrentSurfaceTexture as Next;
-        let Some(surface) = &self.surface else { return false };
-        let surface_texture = match surface.get_current_texture() {
+        let lines = self.quality().lines();
+        let Some(graphics) = &mut self.graphics else { return false };
+        let surface_texture = match graphics.surface.get_current_texture() {
             Next::Success(t) | Next::Suboptimal(t) => t,
             Next::Outdated => {
-                surface.configure(&self.gpu.device, &self.config);
+                graphics.surface.configure(&graphics.gpu.device, &self.config);
                 return false;
             }
             // Validation errors end the program, except those that come from a lost device.
             Next::Lost | Next::Validation => {
-                self.gpu.give_up();
+                graphics.gpu.give_up();
                 return false;
             }
             Next::Timeout | Next::Occluded => {
@@ -694,19 +740,19 @@ impl Screen {
             }
         };
         let view = surface_texture.texture.create_view(&Default::default());
-        let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
+        let mut encoder = graphics.gpu.device.create_command_encoder(&Default::default());
         let size = [self.config.width as f32, self.config.height as f32];
         let brightness = self.settings.brightness * self.lit;
-        let lines = self.quality().lines();
         let (frame, strokes) = self.stage.frame(&self.audio, size, dt, brightness);
-        self.renderer.draw(&self.gpu, &mut encoder, &view, &frame, strokes, &self.audio, lines);
+        graphics.renderer.draw(&graphics.gpu, &mut encoder, &view, &frame, strokes, &self.audio, lines);
 
         // Input still has to reach egui while nothing of it is on screen.
         let run_ui = needs_ui || self.ui_visible || !self.egui.egui_input().events.is_empty();
         let actions = if run_ui { self.draw_ui(&mut encoder, &view) } else { Vec::new() };
-        self.gpu.queue.submit([encoder.finish()]);
+        let Some(Graphics { gpu, .. }) = &self.graphics else { return false };
+        gpu.queue.submit([encoder.finish()]);
         self.window.pre_present_notify();
-        self.gpu.queue.present(surface_texture);
+        gpu.queue.present(surface_texture);
 
         let mut quit = false;
         for action in actions {
@@ -817,12 +863,13 @@ impl Screen {
             pixels_per_point: output.pixels_per_point,
         };
         let mut textures = output.textures_delta;
+        let Some(Graphics { gpu, egui_renderer, .. }) = &mut self.graphics else { return actions };
         for (id, deltas) in &textures.set {
             for delta in deltas {
-                self.egui_renderer.update_texture(&self.gpu.device, &self.gpu.queue, *id, delta);
+                egui_renderer.update_texture(&gpu.device, &gpu.queue, *id, delta);
             }
         }
-        self.egui_renderer.update_buffers(&self.gpu.device, &self.gpu.queue, encoder, &jobs, &screen);
+        egui_renderer.update_buffers(&gpu.device, &gpu.queue, encoder, &jobs, &screen);
         let mut pass = encoder
             .begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("menu"),
@@ -835,10 +882,10 @@ impl Screen {
                 ..Default::default()
             })
             .forget_lifetime();
-        self.egui_renderer.render(&mut pass, &jobs, &screen);
+        egui_renderer.render(&mut pass, &jobs, &screen);
         drop(pass);
         for id in &textures.free {
-            self.egui_renderer.free_texture(id);
+            egui_renderer.free_texture(id);
         }
         textures.clear();
         actions
