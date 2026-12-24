@@ -1,8 +1,6 @@
 <div align="center">
 
-<img src="assets/stipple.png" width="96" alt="">
-
-# Stipple
+<h1><img src="docs/banner.jpg" alt="Stipple: moving light for anything your PC plays"></h1>
 
 **A music visualizer for Windows and Linux that reacts to anything your PC plays.**
 
@@ -10,13 +8,16 @@
 
 <sub>by <a href="https://magicapps.dev">MagicApps</a></sub>
 
-![Loops](docs/loops.jpg)
-
 </div>
 
 Put something on in Spotify, a browser, a game or any other program, and Stipple turns it into
 moving light. It listens to what your PC is already playing, so there is nothing to connect or set
 up. Leave it in a small window, or run it full screen on a spare monitor all day.
+
+- 13 scenes, from a classic equalizer to fire and tunnels
+- [Follows](#choose-what-it-listens-to) everything you hear, a single app or a microphone
+- Never records sound, and stays offline unless you [allow updates](#updates)
+- Some scenes [flash quickly](#flashing-lights), which can trigger seizures in people with photosensitive epilepsy
 
 ## What it looks like
 
