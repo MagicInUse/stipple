@@ -1,6 +1,6 @@
 [package]
 name = "stipple"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 description = "An always-on music visualizer that listens to whatever your computer is playing"
 license = "MIT"
