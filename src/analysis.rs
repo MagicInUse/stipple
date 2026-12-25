@@ -16,9 +16,24 @@ const HIGH_HZ: f32 = 16_000.0;
 /// Below this level the input counts as silence.
 const SILENCE_RMS: f32 = 0.000_25;
 
+/// What a point of the spectrum reads from the two transforms.
+#[derive(Clone, Copy)]
+struct Band {
+    from: f32,
+    to: f32,
+    /// How much of it comes from the short transform.
+    short: f32,
+    tilt: f32,
+}
+
 pub struct Analysis {
     long: Arc<dyn Fft<f32>>,
     short: Arc<dyn Fft<f32>>,
+    /// Thousands of cosines and logarithms that come out the same every frame, so they are kept.
+    long_window: Vec<f32>,
+    short_window: Vec<f32>,
+    bands: Vec<Band>,
+    bands_rate: f32,
     buffer: Vec<Complex32>,
     long_mag: Vec<f32>,
     short_mag: Vec<f32>,
@@ -54,6 +69,10 @@ impl Analysis {
         Self {
             long: planner.plan_fft_forward(HISTORY),
             short: planner.plan_fft_forward(SHORT),
+            long_window: window(HISTORY),
+            short_window: window(SHORT),
+            bands: Vec::new(),
+            bands_rate: 0.0,
             buffer: Vec::new(),
             long_mag: vec![0.0; HISTORY / 2],
             short_mag: vec![0.0; SHORT / 2],
@@ -129,13 +148,10 @@ impl Analysis {
         }
     }
 
-    fn magnitudes(fft: &dyn Fft<f32>, buffer: &mut Vec<Complex32>, samples: &[[f32; 2]], out: &mut [f32]) {
+    fn magnitudes(fft: &dyn Fft<f32>, window: &[f32], buffer: &mut Vec<Complex32>, samples: &[[f32; 2]], out: &mut [f32]) {
         let n = samples.len();
         buffer.clear();
-        buffer.extend(samples.iter().enumerate().map(|(i, s)| {
-            let window = 0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / n as f32).cos();
-            Complex32::new((s[0] + s[1]) * 0.5 * window, 0.0)
-        }));
+        buffer.extend(samples.iter().zip(window).map(|(s, window)| Complex32::new((s[0] + s[1]) * 0.5 * window, 0.0)));
         fft.process(buffer);
         for (m, c) in out.iter_mut().zip(buffer.iter()) {
             *m = c.norm() * 4.0 / n as f32;
@@ -143,26 +159,24 @@ impl Analysis {
     }
 
     fn update_spectrum(&mut self, samples: &[[f32; 2]], rate: f32, gain: f32, dt: f32) {
-        // The long window tells bass notes apart, the short one keeps treble snappy.
-        Self::magnitudes(&*self.long, &mut self.buffer, samples, &mut self.long_mag);
-        Self::magnitudes(&*self.short, &mut self.buffer, &samples[HISTORY - SHORT..], &mut self.short_mag);
+        Self::magnitudes(&*self.long, &self.long_window, &mut self.buffer, samples, &mut self.long_mag);
+        Self::magnitudes(&*self.short, &self.short_window, &mut self.buffer, &samples[HISTORY - SHORT..], &mut self.short_mag);
 
-        let ratio = (HIGH_HZ.min(rate * 0.45) / LOW_HZ).ln();
-        let hz = |i: f32| LOW_HZ * (ratio * i / N as f32).exp();
-        for i in 0..N {
-            let (from, to) = (hz(i as f32 - 1.0), hz(i as f32 + 2.0));
-            let centre = hz(i as f32 + 0.5);
-            let long = strongest(&self.long_mag, from, to, rate / HISTORY as f32);
-            let short = strongest(&self.short_mag, from, to, rate / SHORT as f32);
-            let mix = ((centre / 400.0).log2() / 2.0).clamp(0.0, 1.0);
-            let magnitude = long + (short - long) * mix;
+        if rate != self.bands_rate {
+            self.bands = bands(rate);
+            self.bands_rate = rate;
+        }
+        // The same as `approach`, with its two speeds worked out once for all points.
+        let (rise, fall) = (1.0 - (-dt / 0.018).exp(), 1.0 - (-dt / 0.13).exp());
+        for (i, band) in self.bands.iter().enumerate() {
+            let long = strongest(&self.long_mag, band.from, band.to, rate / HISTORY as f32);
+            let short = strongest(&self.short_mag, band.from, band.to, rate / SHORT as f32);
+            let magnitude = long + (short - long) * band.short;
 
-            // Music has less energy per band the higher it goes; tilt it level.
-            let tilt = 3.2 * (centre / 300.0).log2();
-            let db = 20.0 * (magnitude * gain + 1e-7).log10() + tilt;
+            let db = 20.0 * (magnitude * gain + 1e-7).log10() + band.tilt;
             let target = ((db + 46.0) / 42.0).clamp(0.0, 1.0);
             let target = target * target * (3.0 - 2.0 * target);
-            self.spectrum[i] = approach(self.spectrum[i], target, dt, 0.018, 0.13);
+            self.spectrum[i] += (target - self.spectrum[i]) * if target > self.spectrum[i] { rise } else { fall };
 
             let value = self.spectrum[i];
             if value >= self.peaks[i] {
@@ -213,6 +227,30 @@ impl Analysis {
         let next = (i + 1).min(N - 1);
         self.spectrum[i] + (self.spectrum[next] - self.spectrum[i]) * x.fract()
     }
+}
+
+/// A Hann window: it fades a stretch of sound in and out, so that its ends don't show up as noise.
+fn window(length: usize) -> Vec<f32> {
+    (0..length).map(|i| 0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / length as f32).cos()).collect()
+}
+
+/// The points of the spectrum for a sample rate, evenly spaced by pitch.
+fn bands(rate: f32) -> Vec<Band> {
+    let ratio = (HIGH_HZ.min(rate * 0.45) / LOW_HZ).ln();
+    let hz = |i: f32| LOW_HZ * (ratio * i / N as f32).exp();
+    (0..N)
+        .map(|i| {
+            let centre = hz(i as f32 + 0.5);
+            Band {
+                from: hz(i as f32 - 1.0),
+                to: hz(i as f32 + 2.0),
+                // The long window tells bass notes apart, the short one keeps treble snappy.
+                short: ((centre / 400.0).log2() / 2.0).clamp(0.0, 1.0),
+                // Music has less energy per band the higher it goes; tilt it level.
+                tilt: 3.2 * (centre / 300.0).log2(),
+            }
+        })
+        .collect()
 }
 
 /// Moves towards a target with separate rise and fall times, independent of frame rate.

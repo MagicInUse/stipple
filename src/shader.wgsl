@@ -218,15 +218,21 @@ fn fs_present(in: Screen) -> @location(0) vec4f {
 
     let c = textureSampleLevel(picture, smooth_sampler, to_uv(p), 0.0).rgb * k.gain;
     let v = 1.0 - exp(-max(c.r, max(c.g, c.b)));
-    let direct = 1.0 - exp(-c);
-    let at = v * k.palette_bands;
-    let ramp = palette(mix(min(at, 0.8), at + f.cycle, k.cycling)) * smoothstep(0.02, 0.30, v) * (0.55 + 0.6 * v);
-    var color = mix(direct, ramp, k.palette_mix);
+    // Most scenes use only one of the two ways to colour, and few have bars, so each pixel skips
+    // what would count for nothing.
+    var color = 1.0 - exp(-c);
+    if (k.palette_mix > 0.0) {
+        let at = v * k.palette_bands;
+        let ramp = palette(mix(min(at, 0.8), at + f.cycle, k.cycling)) * smoothstep(0.02, 0.30, v) * (0.55 + 0.6 * v);
+        color = mix(color, ramp, k.palette_mix);
+    }
 
     color *= 1.0 - k.vignette * smoothstep(0.5, 1.9, r);
 
-    let b = bars(in.uv);
-    color = color * (1.0 - b.a) + b.rgb;
+    if (k.bars > 0.0) {
+        let b = bars(in.uv);
+        color = color * (1.0 - b.a) + b.rgb;
+    }
 
     // A touch of noise hides the steps in dark gradients.
     color += (hash(in.position.xy + fract(f.time) * 61.0) - 0.5) / 255.0;

@@ -19,28 +19,39 @@ pub enum Open {
     /// The default output, and the default microphone if there is one that works.
     WithVoice { _output: cpal::Stream, _microphone: Option<cpal::Stream>, ids: [Option<String>; 2] },
     #[cfg(windows)]
-    App(crate::apps::Capture),
+    App { capture: crate::apps::Capture, checks: std::cell::Cell<u32> },
 }
+
+/// How many checks of an app go by between the thorough ones.
+#[cfg(windows)]
+const LOOK_AGAIN_EVERY: u32 = 5;
 
 /// Follows the default device when headphones are plugged in, and an app when it restarts.
 pub fn still_right(open: &Open, source: &Source) -> bool {
     match (open, source) {
         (Open::Device { id, .. }, Source::Everything) => {
-            let now = default_device().and_then(|d| device_id(&d));
+            let now = default_id(HAS_LOOPBACK);
             now.is_none() || now == *id
         }
         (Open::WithVoice { ids: [output, microphone], .. }, _) => {
-            let now = default_device().and_then(|d| device_id(&d));
-            (now.is_none() || now == *output) && default_microphone().and_then(|d| device_id(&d)) == *microphone
+            let now = default_id(HAS_LOOPBACK);
+            (now.is_none() || now == *output) && default_id(false) == *microphone
         }
         // A chosen device reports by itself when it goes away.
         (Open::Device { .. }, _) => true,
         #[cfg(windows)]
-        (Open::App(capture), Source::App { exe, .. }) => {
-            crate::apps::find(exe, Some(capture.pid)) == Some(capture.pid)
+        (Open::App { capture, checks }, Source::App { exe, .. }) => {
+            // Whether another process of the app has started to play means going through every
+            // process and everything that has sound open, so that is looked up less often.
+            checks.set(checks.get() + 1);
+            match crate::apps::running(capture.pid) {
+                Some(false) => false,
+                Some(true) if !checks.get().is_multiple_of(LOOK_AGAIN_EVERY) => true,
+                _ => crate::apps::find(exe, Some(capture.pid)) == Some(capture.pid),
+            }
         }
         #[cfg(windows)]
-        (Open::App(_), _) => false,
+        (Open::App { .. }, _) => false,
     }
 }
 
@@ -50,6 +61,14 @@ fn device_id(device: &cpal::Device) -> Option<String> {
 
 /// Outputs can only be listened to where the system offers loopback.
 const HAS_LOOPBACK: bool = cfg!(any(windows, target_os = "macos"));
+
+/// The id of the default output or microphone. It is the one `default_device` and
+/// `default_microphone` end up with, without going through every device to get there.
+fn default_id(output: bool) -> Option<String> {
+    let host = cpal::default_host();
+    let device = if output { host.default_output_device() } else { host.default_input_device() };
+    device.and_then(|d| device_id(&d))
+}
 
 fn default_device() -> Option<cpal::Device> {
     let host = cpal::default_host();
@@ -99,7 +118,7 @@ pub fn open(shared: &Arc<Shared>, source: &Source) -> Result<(Open, f32, Line), 
             )
             .map_err(|e| Line::new(source, name, |n| format!("Can't listen to {n}: {e}")))?;
             let line = Line::new(source, name, |n| format!("Listening to {n}"));
-            return Ok((Open::App(capture), crate::apps::RATE as f32, line));
+            return Ok((Open::App { capture, checks: Default::default() }, crate::apps::RATE as f32, line));
         }
         #[cfg(not(windows))]
         Source::App { name, .. } => {
