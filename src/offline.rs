@@ -18,7 +18,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         format!("no such scene; pick one of: {}", all().map(|s| s.name()).collect::<Vec<_>>().join(", "))
     })?;
 
-    let (gpu, _) = Gpu::new(&instance(backends()[0], None), None)?;
+    let (gpu, _) = Gpu::new(&instance(backends()[0], None), None, crate::settings::Card::Auto)?;
     let format = wgpu::TextureFormat::Rgba8Unorm;
     let mut renderer = Renderer::new(&gpu, format);
     let extent = wgpu::Extent3d { width, height, depth_or_array_layers: 1 };
@@ -53,7 +53,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
             track.fill(&mut samples, (DEMO_RATE * dt) as usize);
             audio.update(&samples, DEMO_RATE, dt);
             let (frame, strokes) = stage.frame(&audio, [width as f32, height as f32], dt, 1.0);
-            let mut encoder = gpu.device.create_command_encoder(&Default::default());
+            let mut encoder = renderer.start(&gpu);
             renderer.draw(&gpu, &mut encoder, &view, &frame, strokes, &audio, 1080);
             encoder.copy_texture_to_buffer(
                 target.as_image_copy(),
@@ -63,7 +63,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 },
                 extent,
             );
-            gpu.queue.submit([encoder.finish()]);
+            renderer.submit(&gpu, encoder);
             readback.slice(..).map_async(wgpu::MapMode::Read, |_| {});
             gpu.device.poll(wgpu::PollType::wait_indefinitely()).map_err(|e| e.to_string())?;
             {

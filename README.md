@@ -87,8 +87,8 @@ seizures in people with photosensitive epilepsy. Stipple says so when you first 
 | Move the window | Drag the picture |
 
 The menu can also change scenes on a timer, hide the title bar, keep Stipple on top, start it when
-you log in, limit the frame rate and choose how it updates. **About Stipple** shows the version and helps you
-report a problem.
+you log in, limit the frame rate, pick which graphics card draws and choose how it updates. **About Stipple**
+shows the version and helps you report a problem.
 
 ## Choose what it listens to
 
@@ -128,6 +128,8 @@ Every update is signed when it is built, and Stipple ignores anything without th
 
 ## Made to stay on
 
+- On a PC with two graphics cards it uses the power-saving one, unless you pick **High performance** under
+  **Graphics card** in the menu.
 - In a small window, Task Manager shows about 50 MB of memory and 15% of one CPU core on a PC with Intel
   Iris Xe graphics.
 - It fades to black and stops drawing after a few seconds of silence, and wakes up with the music.
@@ -140,8 +142,14 @@ Stipple is new. The Windows version has been tested on only one PC so far, and t
 on virtual screens and in WSL, so reports from other hardware are welcome.
 
 Settings and a log are in `%APPDATA%\Stipple` on Windows and `~/.config/stipple` on Linux. If the picture is broken or the app closes at
-startup, set the environment variable `STIPPLE_BACKEND` to `dx12` (Windows), `gl` (Linux) or `vulkan` to
-force one way of drawing. If that doesn't help, [open an issue](https://github.com/MagicInUse/stipple/issues) and
+startup, update your graphics driver first. On a PC with two graphics cards, try the other one under
+**Graphics card** in the menu.
+
+You can also set the environment variable `STIPPLE_BACKEND` to `gl` (Linux) or `vulkan` to force another way of
+drawing. On Windows, Stipple already uses DirectX 12, and `vulkan` can make it close at startup if you have an
+Intel driver from 2022 or earlier. Remove the variable again if it doesn't help.
+
+If none of this helps, [open an issue](https://github.com/MagicInUse/stipple/issues) and
 attach `stipple.log`. If you have started Stipple again since the problem, attach `stipple.previous.log` too, which
 is the log of the run before. They describe your graphics card and what went wrong, and leave out the names of
 your apps and audio devices. **About Stipple** in the menu opens their folder.

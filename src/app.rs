@@ -16,7 +16,7 @@ use crate::audio::{self, Available, DEMO_RATE, DemoTrack, Source};
 use crate::gpu::{self, Gpu, Renderer};
 use crate::platform;
 use crate::scenes::{GROUPS, Scene, Stage};
-use crate::settings::{Quality, Settings, Updates};
+use crate::settings::{Card, Quality, Settings, Updates};
 use crate::update::{self, Answer, News, Updater};
 
 /// Silence this long starts the fade to black.
@@ -107,6 +107,7 @@ struct Screen {
     config: wgpu::SurfaceConfiguration,
     software: bool,
     backend: wgpu::Backends,
+    card: Card,
     window: Arc<Window>,
 
     last_frame: Instant,
@@ -216,6 +217,10 @@ impl ApplicationHandler for App {
             platform::keep_awake(false);
             screen.remember_window();
             screen.settings.maximized = !screen.settings.fullscreen && screen.window.is_maximized();
+            // Closed before there was a picture, for example while covered. That says nothing about the card.
+            if let Some((_, begun)) = &mut screen.settings.card_on_trial {
+                *begun = false;
+            }
             screen.settings.save();
             if let Some(updater) = &screen.updater {
                 updater.settle();
@@ -242,11 +247,12 @@ fn start_graphics(
     events: &ActiveEventLoop,
     window: &Arc<Window>,
     backends: wgpu::Backends,
+    card: Card,
     software: bool,
 ) -> Result<(Graphics, wgpu::SurfaceConfiguration), String> {
     let instance = gpu::instance(backends, Some(events.owned_display_handle()));
     let surface = instance.create_surface(window.clone()).map_err(|e| e.to_string())?;
-    let (gpu, adapter) = Gpu::new(&instance, Some(&surface))?;
+    let (gpu, adapter) = Gpu::new(&instance, Some(&surface), card)?;
     if gpu.software && !software {
         return Err("only draws in software".into());
     }
@@ -290,16 +296,20 @@ fn find_graphics(
     events: &ActiveEventLoop,
     window: &Arc<Window>,
     backends: &[wgpu::Backends],
+    cards: &[Card],
     rounds: &[bool],
 ) -> Result<(Graphics, wgpu::SurfaceConfiguration), String> {
     let mut problems = Vec::new();
     for &software in rounds {
         for &backends in backends {
-            match start_graphics(events, window, backends, software) {
-                Ok(graphics) => return Ok(graphics),
-                Err(e) => {
-                    log::warn!("{backends:?}: {e}");
-                    problems.push(format!("{backends:?}: {e}"));
+            // The other card comes before the other way of drawing, which is the riskier change.
+            for &card in cards {
+                match start_graphics(events, window, backends, card, software) {
+                    Ok(graphics) => return Ok(graphics),
+                    Err(e) => {
+                        log::warn!("{backends:?}, {card:?}: {e}");
+                        problems.push(format!("{backends:?}: {e}"));
+                    }
                 }
             }
         }
@@ -364,9 +374,25 @@ impl Screen {
             Some(Restart::ByItself { focus, behind }) => (true, focus, behind),
             _ => (false, true, None),
         };
-        let settings = Settings::load();
+        let mut settings = Settings::load();
+        // A card picked in the menu gets one start to show a picture. Until it has, the file keeps
+        // the card that worked, so that one that brings Stipple down can't do it twice.
+        let (card, card_failed) = match settings.card_on_trial {
+            Some((card, false)) => {
+                settings.card_on_trial = Some((card, true));
+                settings.save();
+                (card, false)
+            }
+            Some((_, true)) => {
+                log::warn!("the graphics card picked last did not get to a picture, so the one before stays");
+                settings.card_on_trial = None;
+                settings.save();
+                (settings.card, true)
+            }
+            None => (settings.card, false),
+        };
         let window = make_window(events, &settings, focus)?;
-        let (graphics, config) = find_graphics(events, &window, &gpu::backends(), ROUNDS)?;
+        let (graphics, config) = find_graphics(events, &window, &gpu::backends(), card.order(), ROUNDS)?;
         let egui = start_interface(&window, &graphics.gpu);
         window.set_visible(true);
         if settings.maximized && !settings.fullscreen {
@@ -395,6 +421,7 @@ impl Screen {
             egui,
             software: graphics.gpu.software,
             backend: graphics.gpu.backend,
+            card: graphics.gpu.card,
             graphics: Some(graphics),
             config,
             window,
@@ -426,8 +453,8 @@ impl Screen {
             news: None,
             news_since: now,
             news_is_new: false,
-            message: String::new(),
-            message_until: now,
+            message: if card_failed { "That graphics card didn't work here, so Stipple went back.".into() } else { String::new() },
+            message_until: if card_failed { now + NEWS_SHOWS_FOR } else { now },
             choice: Updates::Never,
             notice_until: greet_until(NOTICE_SHOWS_FOR),
             restart: None,
@@ -442,7 +469,9 @@ impl Screen {
         match event {
             WindowEvent::CloseRequested => return true,
             WindowEvent::Resized(size) => {
-                self.minimized = size.width == 0 || size.height == 0;
+                // Windows leaves a window without a title bar a small size when it is put away. It
+                // reports the size again when the window comes back, which not every system does.
+                self.minimized = size.width == 0 || size.height == 0 || cfg!(windows) && self.window.is_minimized() == Some(true);
                 if !self.minimized {
                     self.config.width = size.width;
                     self.config.height = size.height;
@@ -613,7 +642,7 @@ impl Screen {
         if self.recover_tries == TRIES_PER_WINDOW {
             self.replace_window(events)?;
         }
-        match find_graphics(events, &self.window, &[self.backend], rounds) {
+        match find_graphics(events, &self.window, &[self.backend], &[self.card], rounds) {
             Ok((graphics, config)) => {
                 self.egui = start_interface(&self.window, &graphics.gpu);
                 self.software = graphics.gpu.software;
@@ -699,7 +728,14 @@ impl Screen {
             self.covered = platform::covered(&self.window);
         }
         self.schedule(now, self.covered || dark && !needs_ui);
-        if self.minimized || self.covered || (dark && !needs_ui && self.lit == 0.0 && !self.ui_visible) {
+        let asleep = dark && !needs_ui && self.lit == 0.0 && !self.ui_visible;
+        if self.minimized || self.covered || asleep {
+            // Covered rarely lasts, and what comes back then should be the picture as it was.
+            if (self.minimized || asleep)
+                && let Some(graphics) = &mut self.graphics
+            {
+                graphics.renderer.rest(&graphics.gpu);
+            }
             return false;
         }
         if dark {
@@ -849,7 +885,7 @@ impl Screen {
             }
         };
         let view = surface_texture.texture.create_view(&Default::default());
-        let mut encoder = graphics.gpu.device.create_command_encoder(&Default::default());
+        let mut encoder = graphics.renderer.start(&graphics.gpu);
         let size = [self.config.width as f32, self.config.height as f32];
         let brightness = self.settings.brightness * self.lit;
         let (frame, strokes) = self.stage.frame(&self.audio, size, dt, brightness);
@@ -858,10 +894,16 @@ impl Screen {
         // Input still has to reach egui while nothing of it is on screen.
         let run_ui = needs_ui || self.ui_visible || !self.egui.egui_input().events.is_empty();
         let actions = if run_ui { self.draw_ui(&mut encoder, &view) } else { Vec::new() };
-        let Some(Graphics { gpu, .. }) = &self.graphics else { return false };
-        gpu.queue.submit([encoder.finish()]);
+        let Some(Graphics { gpu, renderer, .. }) = &mut self.graphics else { return false };
+        renderer.submit(gpu, encoder);
         self.window.pre_present_notify();
         gpu.queue.present(surface_texture);
+        if let Some((card, true)) = self.settings.card_on_trial {
+            // It draws, so it stays.
+            self.settings.card = card;
+            self.settings.card_on_trial = None;
+            self.settings.save();
+        }
         // Again, because some systems only bring the window up by now.
         if let Some(other) = self.behind.take() {
             platform::put_behind(&self.window, other);
@@ -964,6 +1006,10 @@ impl Screen {
         }
         if self.settings != before {
             self.apply(&before);
+            // Another card means starting everything that draws afresh, which a restart does best.
+            if self.settings.card_on_trial != before.card_on_trial && self.settings.card_on_trial.is_some() {
+                actions.push(Action::Restart);
+            }
         }
         if drag {
             let _ = self.window.drag_window();
@@ -1245,6 +1291,15 @@ fn menu(
     ui.menu_button("Quality", |ui| {
         for (quality, label) in Quality::ALL {
             ui.selectable_value(&mut settings.quality, quality, label);
+        }
+    });
+    ui.menu_button("Graphics card", |ui| {
+        let mut card = settings.card;
+        for (choice, label) in Card::ALL {
+            ui.selectable_value(&mut card, choice, label).on_hover_text("For computers with two. Stipple starts again to change it.");
+        }
+        if card != settings.card {
+            settings.card_on_trial = Some((card, false));
         }
     });
     ui.horizontal(|ui| {

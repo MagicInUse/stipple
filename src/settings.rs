@@ -39,6 +39,30 @@ impl Quality {
     }
 }
 
+/// Which graphics card draws the picture, on computers that have two.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub enum Card {
+    /// Stipple chooses. For now that is the frugal one, because it draws all day.
+    #[default]
+    Auto,
+    Frugal,
+    Fast,
+}
+
+impl Card {
+    pub const ALL: [(Card, &str); 3] =
+        [(Card::Auto, "Automatic"), (Card::Frugal, "Power saving"), (Card::Fast, "High performance")];
+
+    /// What to try, in this order: whoever picks a card that can't draw still gets a picture.
+    pub fn order(self) -> &'static [Card] {
+        match self {
+            Card::Auto => &[Card::Auto],
+            Card::Frugal => &[Card::Frugal, Card::Fast],
+            Card::Fast => &[Card::Fast, Card::Frugal],
+        }
+    }
+}
+
 /// How new versions get here.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub enum Updates {
@@ -74,6 +98,11 @@ pub struct Settings {
     /// Seconds between automatic scene changes; 0 stays on one scene.
     pub shuffle_seconds: u32,
     pub quality: Quality,
+    pub card: Card,
+    /// A card that was picked in the menu and has not drawn a picture yet, and whether a start
+    /// with it has begun. One that is still here at the start after that brought Stipple down, so
+    /// the card that worked stays.
+    pub card_on_trial: Option<(Card, bool)>,
     pub brightness: f32,
     pub fade_when_quiet: bool,
     /// Stop drawing while other windows hide all of the picture.
@@ -98,6 +127,8 @@ impl Default for Settings {
             scene: Scene::Equalizer,
             shuffle_seconds: 0,
             quality: Quality::Balanced,
+            card: Card::Auto,
+            card_on_trial: None,
             brightness: 1.0,
             fade_when_quiet: true,
             pause_when_covered: true,
