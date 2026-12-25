@@ -17,7 +17,8 @@ permissions:
   contents: read
 
 env:
-  RUST: 1.101.0
+  # Not 1.101.0: with the mingw-w64 of Ubuntu 24.04 it makes programs for Windows that crash at the start.
+  RUST: 1.100.1
   RUSTUP: 1.29.3
   RUSTUP_SHA256: b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55
 
@@ -51,6 +52,21 @@ jobs:
         with:
           name: Stipple-windows
           path: dist/Stipple-windows.zip*
+
+  # It is made on Linux, so nothing up to here has shown that it runs.
+  windows-starts:
+    needs: windows
+    runs-on: windows-2025
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: Stipple-windows
+      - name: The program for Windows starts
+        shell: bash
+        run: |
+          unzip -q Stipple-windows.zip
+          version="$(Stipple/Stipple.exe --version)"
+          echo "$version" | tr -d '\r' | grep -xE '[0-9]+\.[0-9]+\.[0-9]+'
 
   linux:
     runs-on: ubuntu-24.04
@@ -86,7 +102,7 @@ jobs:
 
   attach:
     if: github.event_name == 'release'
-    needs: [windows, linux]
+    needs: [windows, windows-starts, linux]
     runs-on: ubuntu-24.04
     # Holds the key that updates are signed with, and only lets release tags use it.
     environment: release
