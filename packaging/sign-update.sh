@@ -10,6 +10,10 @@
 #   packaging/sign-update.sh --new-key <file for the backup>
 #
 # GitHub never shows a secret again, so that file is the only copy. It doesn't belong in this repository.
+#
+# To replace the key, add the public half of the new one to update-key.pub as a second line and release
+# that, still signed with the old key. From the release after it, sign with the new one. Take the old
+# line out once hardly anyone still has a version that only knows that key.
 set -euo pipefail
 
 repository=MagicInUse/stipple
@@ -49,7 +53,7 @@ tag="${2:?say which release to sign, such as v0.5.0}"
 folder="${3:?say where the downloads are}"
 [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "$tag is not a version such as v0.5.0"
 grep -qs "PRIVATE KEY" "$key" || fail "The private key is missing."
-[ "$(public_half "$key")" = "$(tr -d ' \r\n' < "$public")" ] || fail "This is not the key that Stipple checks for."
+tr -d ' \r' < "$public" | grep -qx "$(public_half "$key")" || fail "This is not a key that Stipple checks for."
 key="$(cd "$(dirname "$key")" && pwd)/$(basename "$key")"
 cd "$folder"
 

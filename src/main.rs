@@ -55,6 +55,8 @@ impl log::Log for Log {
 }
 
 fn main() {
+    #[cfg(windows)]
+    platform::only_system_libraries();
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().is_some_and(|a| a == "--render") {
         if let Err(e) = offline::run(&args[1..]) {
