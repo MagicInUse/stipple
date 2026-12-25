@@ -174,12 +174,22 @@ pub enum Scene {
     SoftLights,
     Fireflies,
     Starburst,
+    Waterfall,
+    Vectorscope,
+    Epicycles,
+    Spirograph,
+    Sunflower,
+    Attractor,
 }
 
 /// Menu groups.
-pub const GROUPS: [(&str, &[Scene]); 4] = [
-    ("Levels", &[Scene::Equalizer, Scene::Haze, Scene::Bonfire, Scene::Waveform]),
+pub const GROUPS: [(&str, &[Scene]); 5] = [
+    ("Levels", &[Scene::Equalizer, Scene::Haze, Scene::Bonfire, Scene::Waveform, Scene::Waterfall]),
     ("Loops", &[Scene::Loops]),
+    (
+        "Curves",
+        &[Scene::Vectorscope, Scene::Epicycles, Scene::Spirograph, Scene::Sunflower, Scene::Attractor],
+    ),
     (
         "Patterns",
         &[Scene::Tunnel, Scene::Mirrors, Scene::Whirlpool, Scene::Orbits, Scene::Vines],
@@ -207,6 +217,12 @@ impl Scene {
             Scene::SoftLights => "Soft lights",
             Scene::Fireflies => "Fireflies",
             Scene::Starburst => "Starburst",
+            Scene::Waterfall => "Waterfall",
+            Scene::Vectorscope => "Vectorscope",
+            Scene::Epicycles => "Epicycles",
+            Scene::Spirograph => "Spirograph",
+            Scene::Sunflower => "Sunflower",
+            Scene::Attractor => "Attractor",
         }
     }
 
@@ -364,9 +380,51 @@ impl Scene {
                 gain: 1.7,
                 ..base
             },
+            // The sound of the last seconds falls down the screen and cools off on the way.
+            Scene::Waterfall => Look {
+                drift: [0.0, -FALL],
+                decay: 0.9972,
+                fade: 0.0002,
+                blur: 0.0,
+                palette_mix: 1.0,
+                palette_bands: 0.95,
+                cycling: 0.0,
+                gain: 1.5,
+                vignette: 0.0,
+                palette: palette([0x06021c, 0x4b1590, 0xe0325e, 0xffa22e, 0xfff6c8]),
+                ..base
+            },
+            Scene::Vectorscope => Look { zoom: 1.004, decay: 0.90, fade: 0.002, gain: 1.8, vignette: 0.3, ..base },
+            Scene::Epicycles => Look { zoom: 1.004 + 0.003 * a.bass, decay: 0.90, gain: 2.0, ..base },
+            Scene::Spirograph => Look {
+                zoom: 1.006 + 0.004 * a.bass,
+                rotate: -0.004,
+                decay: 0.945,
+                gain: 1.9,
+                ..base
+            },
+            Scene::Sunflower => Look { zoom: 1.004, decay: 0.90, gain: 2.2, vignette: 0.3, ..base },
+            Scene::Attractor => Look {
+                decay: 0.984,
+                fade: 0.0008,
+                blur: 0.02,
+                palette_mix: 1.0,
+                palette_bands: 1.1,
+                cycling: 0.35,
+                gain: 1.6,
+                palette: palette([0x07123f, 0x1f6fd1, 0x35e0c2, 0xf7e27a, 0xffffff]),
+                ..base
+            },
         }
     }
 }
+
+/// How far the waterfall falls per 1/60 s. It takes six seconds to the bottom.
+const FALL: f32 = 2.0 / 360.0;
+
+/// Gears of the spirograph: how often the small wheel goes around inside the big one until the
+/// curve closes, and how many points the curve has then.
+const GEARS: [(f32, f32); 8] = [(3.0, 8.0), (5.0, 12.0), (3.0, 7.0), (5.0, 14.0), (4.0, 9.0), (3.0, 10.0), (5.0, 11.0), (4.0, 15.0)];
 
 struct Firefly {
     at: P,
@@ -388,6 +446,13 @@ struct State {
     spin: f32,
     fold_count: f32,
     fireflies: Vec<Firefly>,
+    /// The gears before and now, and how far the change has come, 0..1.
+    gears: [usize; 2],
+    gear_change: f32,
+    /// How far the vectorscope is stretched, sideways and up.
+    stretch: P,
+    /// Where the attractor has got to.
+    wanderer: P,
     random: u32,
 }
 
@@ -410,7 +475,12 @@ impl State {
             for i in 0..self.morph_to.len() {
                 self.morph_to[i] = self.random() * 2.0 - 1.0;
             }
+            // Never the same gear twice in a row.
+            let step = 1 + ((self.morph_to[5] * 0.5 + 0.5) * (GEARS.len() - 1) as f32) as usize % (GEARS.len() - 1);
+            self.gears = [self.gears[1], (self.gears[1] + step) % GEARS.len()];
+            self.gear_change = 0.0;
         }
+        self.gear_change = (self.gear_change + dt / 2.5).min(1.0);
         for (value, to) in self.morph.iter_mut().zip(self.morph_to) {
             *value += (to - *value) * (1.0 - (-dt / 1.4).exp());
         }
@@ -439,6 +509,10 @@ impl Stage {
             spin: 0.0,
             fold_count: 8.0,
             fireflies: Vec::new(),
+            gears: [1, 0],
+            gear_change: 1.0,
+            stretch: [2.0, 0.8],
+            wanderer: [0.1; 2],
             random: seed | 1,
         };
         for i in 0..260 {
@@ -525,6 +599,24 @@ fn ring(wave: &[f32], points: usize, at: impl Fn(f32, f32) -> P) -> impl Iterato
         let ease = (x * 6.0).min(1.0);
         at(x, wave[N - 1] + (v - wave[N - 1]) * ease)
     })
+}
+
+/// Clifford's attractor: sines and cosines of one point give the next, and though it never comes
+/// back to the same one, all of them together make a shape.
+fn jump([x, y]: P, [a, b, c, d]: [f32; 4]) -> P {
+    [(a * y).sin() + c * (a * x).cos(), (b * x).sin() + d * (b * y).cos()]
+}
+
+/// The shape changes with these settings, moved by two sets of values in -1..1. Elsewhere it often
+/// shrinks to a few points. Around this place, and with the ones `beside` it, it always fills the picture.
+fn clifford(slow: [f32; 4], fast: [f32; 4]) -> [f32; 4] {
+    std::array::from_fn(|i| [-1.46, 1.77, 1.06, 0.66][i] + 0.10 * slow[i] + 0.05 * fast[i])
+}
+
+/// Settings close by, at 0..1 of the way through a small range.
+fn beside([a, b, c, d]: [f32; 4], at: f32) -> [f32; 4] {
+    let off = 0.12 * (at - 0.5);
+    [a + off, b - off, c + off, d + off]
 }
 
 fn draw(scene: Scene, a: &Analysis, s: &mut State, aspect: f32, dt: f32, pen: &mut Pen) {
@@ -692,5 +784,203 @@ fn draw(scene: Scene, a: &Analysis, s: &mut State, aspect: f32, dt: f32, pen: &m
             let points = ring(right, 160, |x, v| polar(x * TAU + PI / 2.0, inner * 0.8 + v * 0.07));
             pen.path(points.map(|p| (p, hue(t * 0.04 + 0.5, 0.4, 0.9 * life))), 0.008);
         }
+        Scene::Waterfall => {
+            const COLUMNS: usize = 220;
+            // One frame has to reach the next, also at 30 fps.
+            let radius = (FALL * dt * 60.0 * 1.6).max(0.012);
+            let x = |i: usize| (i as f32 / COLUMNS as f32 * 2.0 - 1.0) * aspect;
+            for i in 0..COLUMNS {
+                let v = a.band((i as f32 + 0.5) / COLUMNS as f32);
+                pen.line([x(i), 0.985], [x(i + 1), 0.985], radius, [v.powf(1.6) * 1.8 * life; 3]);
+            }
+        }
+        Scene::Vectorscope => {
+            // Left against right, turned so that what both play stands upright and what differs goes
+            // sideways. Most music differs little, so each direction is stretched to fill the picture,
+            // up to a point: one voice in the middle should still be a line.
+            let point = |i: usize| [right[i] - left[i], left[i] + right[i]];
+            let mean = (0..N).map(point).fold([0.0; 2], |sum: P, p| [sum[0] + p[0] * p[0], sum[1] + p[1] * p[1]]);
+            for (axis, (size, most)) in [(0.42 * aspect.min(1.3), 9.0), (0.40, 1.6)].into_iter().enumerate() {
+                let want = (size / (mean[axis] / N as f32).sqrt().max(1e-3)).min(most);
+                s.stretch[axis] += (want - s.stretch[axis]) * (1.0 - (-dt / 0.6).exp());
+            }
+            let point = |i: usize| {
+                // What sticks out is bent back in before the edge.
+                let bend = |v: f32, edge: f32| v / (1.0 + (v / edge).powi(4)).powf(0.25);
+                let [x, y] = point(i);
+                [bend(x * s.stretch[0], aspect * 0.92), bend(y * s.stretch[1], 0.92)]
+            };
+            for i in 1..N {
+                let (from, to) = (point(i - 1), point(i));
+                // Like the beam in a tube, it lights up less where it is fast.
+                let speed = ((to[0] - from[0]).powi(2) + (to[1] - from[1]).powi(2)).sqrt();
+                let light = (0.22 + 1.0 / (1.0 + speed * 14.0)) * life;
+                pen.line(from, to, 0.007 + 0.003 * a.beat, hue(0.38 + t * 0.02 + 0.8 * speed.min(0.4), 0.8, light));
+            }
+        }
+        Scene::Epicycles => {
+            const ARMS: usize = 10;
+            const POINTS: usize = 420;
+            // Arm k turns k times as fast as the first one, every other one backwards.
+            let arms: [(f32, f32, f32); ARMS] = std::array::from_fn(|i| {
+                let k = i as f32 + 1.0;
+                let speed = if i % 2 == 0 { k } else { -k };
+                let length = 0.58 / k * (0.35 + 1.1 * a.band(0.04 + 0.085 * i as f32));
+                (speed, length, k * 0.9 + s.morph[i % 6] * 1.4)
+            });
+            let turn = s.spin * 0.30;
+            // Stretched out in one line they would reach too far, which they hardly ever are.
+            let size = (1.2 / arms.iter().map(|arm| arm.1).sum::<f32>()).min(1.0);
+            let wide = size * (aspect / 1.2).clamp(0.6, 1.3);
+            let joint = |at: f32, count: usize| {
+                let [x, y] = arms[..count].iter().fold([0.0, 0.0], |[x, y], (speed, length, phase)| {
+                    let p = polar(at * speed + phase, *length);
+                    [x + p[0], y + p[1]]
+                });
+                [x * wide, y * size]
+            };
+            // The curve the arms are drawing, brightest where they have just been.
+            pen.path((0..=POINTS).map(|i| {
+                let x = i as f32 / POINTS as f32;
+                (joint(turn - x * TAU, ARMS), hue(x * 0.7 + t * 0.05, 0.8, (0.32 + 0.95 * (1.0 - x).powi(2)) * life))
+            }), 0.010);
+            for (i, &(_, length, _)) in arms.iter().enumerate() {
+                let (from, to) = (joint(turn, i), joint(turn, i + 1));
+                pen.path((0..=32).map(|j| {
+                    let p = polar(j as f32 / 32.0 * TAU, length);
+                    ([from[0] + p[0] * wide, from[1] + p[1] * size], [0.13 * life; 3])
+                }), 0.004);
+                pen.line(from, to, 0.006, [0.5 * life; 3]);
+            }
+            pen.dot(joint(turn, ARMS), 0.020 + 0.014 * a.beat, [0.9 * life; 3]);
+        }
+        Scene::Spirograph => {
+            const POINTS: usize = 760;
+            let change = s.gear_change * s.gear_change * (3.0 - 2.0 * s.gear_change);
+            // The curve of a pen that sits on a wheel rolling around inside a ring. Further from the
+            // middle of the wheel it makes loops, closer it makes waves.
+            let pen_at = |(rounds, points): (f32, f32), angle: f32, reach: f32| {
+                let wheel = rounds / points;
+                let arm = wheel * reach;
+                let (p, q) = (polar(rounds * angle, 1.0 - wheel), polar((points - rounds) * angle, arm));
+                let size = 0.92 / (1.0 - wheel + arm);
+                [(p[0] + q[0]) * size, (p[1] - q[1]) * size]
+            };
+            // A big one, and a small one inside that turns the other way.
+            for (gears, size, turn, reach, tone) in [
+                (s.gears, 1.0, s.spin * 0.30, 1.0 + 0.55 * a.bass.min(2.0), 0.0),
+                ([s.gears[1], s.gears[0]], 0.42, -s.spin * 0.45, 0.8 + 0.6 * a.mid.min(2.0), 0.45),
+            ] {
+                let (sin, cos) = turn.sin_cos();
+                let points = POINTS as f32 * if size < 1.0 { 0.75 } else { 1.0 };
+                pen.path((0..=points as usize).map(|i| {
+                    let x = i as f32 / points;
+                    let (from, to) = (pen_at(GEARS[gears[0]], x * TAU, reach), pen_at(GEARS[gears[1]], x * TAU, reach));
+                    let p = [from[0] + (to[0] - from[0]) * change, from[1] + (to[1] - from[1]) * change];
+                    let v = a.band((x * 5.0).fract() * 0.9);
+                    let color = hue(x + tone + t * 0.06, 0.8, (0.20 + 0.95 * v) * life);
+                    ([(p[0] * cos - p[1] * sin) * size, (p[0] * sin + p[1] * cos) * size], color)
+                }), 0.0055 + 0.003 * a.beat);
+            }
+        }
+        Scene::Sunflower => {
+            const SEEDS: usize = 420;
+            // Every seed sits a golden angle further. A hair more or less winds up the spirals.
+            let golden = 2.399_963 + s.morph[0] * 0.0022;
+            for i in 0..SEEDS {
+                let x = (i as f32 + 0.5) / SEEDS as f32;
+                let v = a.band(x * 0.95);
+                let r = 0.95 * x.sqrt() * (1.0 + 0.03 * a.beat);
+                let color = hue(0.02 + 0.38 * x + t * 0.03, 0.85, (0.22 + 1.5 * v) * life);
+                pen.dot(polar(i as f32 * golden + s.spin * 0.20, r), 0.016 + 0.030 * v, color);
+            }
+        }
+        Scene::Attractor => {
+            const BUNDLES: usize = 6;
+            const DOTS: usize = 250;
+            let bass = (a.bass - 1.0).clamp(-1.0, 1.0);
+            let settings = clifford([s.morph[1], s.morph[2], s.morph[3], s.morph[4]], [(t * 0.23).sin(), (t * 0.19).cos(), bass, (t * 0.31).sin()]);
+            let wide = 0.42 * (aspect / 1.2).clamp(0.6, 1.5);
+            for bundle in 0..BUNDLES {
+                let settings = beside(settings, bundle as f32 / (BUNDLES - 1) as f32);
+                for i in 0..DOTS {
+                    let [x, y] = s.wanderer;
+                    s.wanderer = jump(s.wanderer, settings);
+                    let far = ((s.wanderer[0] - x).powi(2) + (s.wanderer[1] - y).powi(2)).sqrt();
+                    let v = a.band((i % 50) as f32 / 50.0);
+                    let light = (0.10 + 0.17 * far.min(3.0) + 0.7 * v) * life;
+                    pen.dot([s.wanderer[0] * wide, s.wanderer[1] * 0.50], 0.0042 + 0.004 * v, [light; 3]);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::analysis::HISTORY;
+    use crate::audio::{DEMO_RATE, DemoTrack};
+
+    /// Plays the demo track, then silence, and gives every frame to `see`.
+    fn play(scene: Scene, fps: usize, aspect: f32, mut see: impl FnMut(bool, &[Vertex])) {
+        let (mut track, mut samples, mut audio) = (DemoTrack::new(), vec![[0.0; 2]; HISTORY], Analysis::new());
+        let mut stage = Stage::new(scene, 3);
+        for frame in 0..fps * 10 {
+            let playing = frame < fps * 7;
+            if playing {
+                track.fill(&mut samples, DEMO_RATE as usize / fps);
+            } else {
+                samples.fill([0.0; 2]);
+            }
+            audio.update(&samples, DEMO_RATE, 1.0 / fps as f32);
+            let (_, strokes) = stage.frame(&audio, [900.0 * aspect, 900.0], 1.0 / fps as f32, 1.0);
+            see(playing || frame < fps * 9, strokes);
+        }
+    }
+
+    #[test]
+    fn scenes_draw_a_sane_amount_and_stop_with_the_music() {
+        for scene in all() {
+            for (fps, aspect) in [(60, 16.0 / 9.0), (30, 1.08), (30, 0.5)] {
+                play(scene, fps, aspect, |heard, strokes| {
+                    // Six corners each, and two scenes can blend.
+                    assert!(strokes.len() <= 6 * 2000, "{} draws {} strokes", scene.name(), strokes.len() / 6);
+                    let sane = |v: &Vertex| v.at.iter().chain(&v.local).chain(&v.color).all(|x| x.is_finite());
+                    assert!(strokes.iter().all(sane), "{} draws nonsense", scene.name());
+                    // The waveform is a flat line in silence, and fireflies still glow a little.
+                    let dark = |v: &Vertex| v.color.iter().all(|&c| c < 0.05);
+                    assert!(heard || scene == Scene::Waveform || strokes.iter().all(dark), "{} stays lit in silence", scene.name());
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn the_attractor_always_fills_the_picture() {
+        let mut state = Stage::new(Scene::Attractor, 5).state;
+        for _ in 0..3000 {
+            let mut values = || std::array::from_fn(|_| state.random() * 2.0 - 1.0);
+            let settings = clifford(values(), values());
+            let (mut point, mut seen) = ([0.1; 2], std::collections::HashSet::new());
+            for i in 0..6 * 460 {
+                point = jump(point, beside(settings, (i / 460) as f32 / 5.0));
+                seen.insert(point.map(|v| (v * 20.0) as i32));
+            }
+            assert!(seen.len() > 450, "only {} places with {settings:?}", seen.len());
+        }
+    }
+
+    #[test]
+    fn the_spirograph_closes_and_changes_gears() {
+        assert!(GEARS.iter().all(|&(rounds, points)| rounds.fract() == 0.0 && points.fract() == 0.0 && rounds < points));
+        let mut stage = Stage::new(Scene::Spirograph, 9);
+        let (audio, mut used) = (Analysis::new(), std::collections::HashSet::new());
+        for _ in 0..60 * 120 {
+            stage.state.advance(&audio, 1.0 / 60.0);
+            assert_ne!(stage.state.gears[0], stage.state.gears[1]);
+            used.insert(stage.state.gears[1]);
+        }
+        assert!(used.len() >= 4, "only {} gears in two minutes", used.len());
     }
 }
