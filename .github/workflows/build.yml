@@ -64,7 +64,7 @@ jobs:
       - name: The program for Windows starts
         shell: bash
         run: |
-          unzip -q Stipple-windows.zip
+          powershell -NoProfile -Command 'Expand-Archive Stipple-windows.zip .'
           version="$(Stipple/Stipple.exe --version)"
           echo "$version" | tr -d '\r' | grep -xE '[0-9]+\.[0-9]+\.[0-9]+'
 
