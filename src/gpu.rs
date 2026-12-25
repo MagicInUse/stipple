@@ -2,14 +2,27 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use bytemuck::{Pod, Zeroable};
 
 use crate::analysis::{Analysis, N};
 use crate::scenes::{Look, Vertex};
+use crate::settings::Card;
 
 const PICTURE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const SOUND_ROWS: usize = 2;
+const SOUND_BYTES: u64 = (N * SOUND_ROWS * size_of::<f32>()) as u64;
+/// DX12 only copies to a texture from such a place in a buffer. From anywhere else wgpu copies
+/// through one more buffer, which it makes for the occasion.
+const TEXTURE_DATA_ALIGNMENT: u64 = 512;
+/// A driver that is this slow won't get any better from waiting longer.
+const PATIENCE: Duration = Duration::from_secs(1);
+/// The shader lets no pixel of the picture get brighter than this.
+const BRIGHTEST: f32 = 8.0;
+/// The picture counts as black once the sums say so for this many frames. They are done here
+/// with more digits than the picture has, so it can be a frame or two behind.
+const BLACK_AFTER: u32 = 30;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -39,6 +52,7 @@ pub struct Gpu {
     pub software: bool,
     /// What it draws with, to go back to after a loss.
     pub backend: wgpu::Backends,
+    pub card: Card,
     lost: Arc<AtomicBool>,
 }
 
@@ -53,7 +67,19 @@ pub struct Renderer {
     sound: wgpu::Texture,
     sound_view: wgpu::TextureView,
     sampler: wgpu::Sampler,
+    /// Takes what changes every frame to the GPU.
+    ///
+    /// `Queue::write_buffer` and `write_texture` make a buffer for every write and throw it away
+    /// afterwards. Intel's driver 30.0.101.1298 loses about 100 bytes of memory each time, which
+    /// came to 60 MB per hour of music. The belt keeps its buffers and uses them again.
+    uploads: wgpu::util::StagingBelt,
+    upload_room: u64,
+    /// The last two frames that were sent off, the older one first.
+    submitted: [Option<wgpu::SubmissionIndex>; 2],
     pictures: Option<Pictures>,
+    /// No pixel of the picture is brighter than this, and for how many frames that has been nothing.
+    brightest: f32,
+    black_frames: u32,
 }
 
 /// The picture is kept in two textures: read last frame's, write this frame's, swap.
@@ -100,10 +126,13 @@ impl Gpu {
         self.lost.store(true, Ordering::Release);
     }
 
-    pub fn new(instance: &wgpu::Instance, surface: Option<&wgpu::Surface>) -> Result<(Self, wgpu::Adapter), String> {
+    pub fn new(instance: &wgpu::Instance, surface: Option<&wgpu::Surface>, card: Card) -> Result<(Self, wgpu::Adapter), String> {
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            // This runs all day, so prefer the frugal GPU where there are two.
-            power_preference: wgpu::PowerPreference::LowPower,
+            // This runs all day, so prefer the frugal GPU where there are two, unless told otherwise.
+            power_preference: match card {
+                Card::Auto | Card::Frugal => wgpu::PowerPreference::LowPower,
+                Card::Fast => wgpu::PowerPreference::HighPerformance,
+            },
             compatible_surface: surface,
             ..Default::default()
         }))
@@ -142,7 +171,7 @@ impl Gpu {
         });
         let info = adapter.get_info();
         let (software, backend) = (info.device_type == wgpu::DeviceType::Cpu, info.backend.into());
-        Ok((Self { device, queue, software, backend, lost }, adapter))
+        Ok((Self { device, queue, software, backend, card, lost }, adapter))
     }
 }
 
@@ -233,6 +262,7 @@ impl Renderer {
             view_formats: &[],
         });
         let vertex_room = 6 * 2048;
+        let upload_room = 1 << 16;
         Self {
             warp: pipeline("vs_screen", "fs_warp", PICTURE_FORMAT, None, &[]),
             stroke: pipeline(
@@ -260,8 +290,22 @@ impl Renderer {
                 address_mode_v: wgpu::AddressMode::MirrorRepeat,
                 ..Default::default()
             }),
+            uploads: wgpu::util::StagingBelt::new(device.clone(), upload_room),
+            upload_room,
+            submitted: [None, None],
             pictures: None,
+            brightest: 0.0,
+            black_frames: 0,
             layout,
+        }
+    }
+
+    /// Lets go of the picture while nothing is shown: it takes tens of MB at full size. The next
+    /// frame starts from black.
+    pub fn rest(&mut self, gpu: &Gpu) {
+        if self.pictures.take().is_some() {
+            // It only goes once the frames that used it are known to be done.
+            wait_for(gpu, self.submitted[1].take());
         }
     }
 
@@ -297,8 +341,24 @@ impl Renderer {
                 })
             });
             self.pictures = Some(Pictures { size, views, groups, newest: 0 });
+            // New textures are black.
+            (self.brightest, self.black_frames) = (0.0, BLACK_AFTER);
         }
         self.pictures.as_mut().unwrap()
+    }
+
+    /// Starts a frame, which `submit` sends off.
+    pub fn start(&mut self, gpu: &Gpu) -> wgpu::CommandEncoder {
+        // wgpu records a frame with things it uses again once the GPU is done with them. While they
+        // are busy it makes more, which take over 1 MB each on DX12 and stay for good, so let the
+        // GPU finish the frame before the last one first.
+        wait_for(gpu, self.submitted[0].take());
+        gpu.device.create_command_encoder(&Default::default())
+    }
+
+    pub fn submit(&mut self, gpu: &Gpu, encoder: wgpu::CommandEncoder) {
+        let index = gpu.queue.submit([encoder.finish()]);
+        self.submitted = [self.submitted[1].take(), Some(index)];
     }
 
     /// Draws one frame into `target`. The moving picture is computed at up to `max_lines` rows
@@ -317,29 +377,61 @@ impl Renderer {
         let lines = (height as u32).clamp(64, max_lines);
         let columns = ((width / height * lines as f32).round() as u32).clamp(64, 8192);
 
-        gpu.queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(frame));
+        let stroke_bytes: &[u8] = bytemuck::cast_slice(strokes);
+        // One buffer takes all of a frame, so that two of them can take turns.
+        let needed = SOUND_BYTES + TEXTURE_DATA_ALIGNMENT + size_of::<Frame>() as u64 + stroke_bytes.len() as u64;
+        if needed > self.upload_room {
+            self.upload_room = needed.next_power_of_two();
+            self.uploads = wgpu::util::StagingBelt::new(gpu.device.clone(), self.upload_room);
+        }
         let mut rows = [0.0f32; N * SOUND_ROWS];
         rows[..N].copy_from_slice(&audio.spectrum);
         rows[N..].copy_from_slice(&audio.peaks);
-        gpu.queue.write_texture(
+        let place = self.uploads.allocate(
+            wgpu::BufferSize::new(SOUND_BYTES).unwrap(),
+            wgpu::BufferSize::new(TEXTURE_DATA_ALIGNMENT).unwrap(),
+        );
+        place.get_mapped_range_mut().expect("write the sound").copy_from_slice(bytemuck::cast_slice(&rows));
+        encoder.copy_buffer_to_texture(
+            wgpu::TexelCopyBufferInfo {
+                buffer: place.buffer(),
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: place.offset(),
+                    bytes_per_row: Some(N as u32 * 4),
+                    rows_per_image: None,
+                },
+            },
             self.sound.as_image_copy(),
-            bytemuck::cast_slice(&rows),
-            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(N as u32 * 4), rows_per_image: None },
             self.sound.size(),
         );
+        let size = wgpu::BufferSize::new(size_of::<Frame>() as u64).unwrap();
+        self.uploads.write_buffer(encoder, &self.uniforms, 0, size).copy_from_slice(bytemuck::bytes_of(frame));
         if strokes.len() > self.vertex_room {
             self.vertex_room = strokes.len().next_power_of_two();
             self.vertices = vertex_buffer(&gpu.device, self.vertex_room);
         }
-        gpu.queue.write_buffer(&self.vertices, 0, bytemuck::cast_slice(strokes));
+        if let Some(size) = wgpu::BufferSize::new(stroke_bytes.len() as u64) {
+            self.uploads.write_buffer(encoder, &self.vertices, 0, size).copy_from_slice(stroke_bytes);
+        }
 
         self.pictures(gpu, (columns, lines));
+        // Warping only moves, blurs and dims what is there. Where nothing is drawn, as in the
+        // equalizer, that soon leaves a black picture, and warping black is work for nothing.
+        let was_black = self.black_frames >= BLACK_AFTER;
+        let step = frame.dt * 60.0;
+        let left = self.brightest * frame.look.decay.powf(step) - frame.look.fade * step;
+        self.brightest = match !strokes.is_empty() || frame.look.fuel > 0.0 {
+            true => BRIGHTEST,
+            false if left <= 0.0 => 0.0,
+            false => BRIGHTEST.min(left),
+        };
+        self.black_frames = if self.brightest == 0.0 { self.black_frames.saturating_add(1) } else { 0 };
+
         let pictures = self.pictures.as_mut().unwrap();
-        let old = pictures.newest;
-        let new = 1 - old;
-        pictures.newest = new;
-        {
-            let mut pass = begin(encoder, &pictures.views[new]);
+        if !(was_black && self.brightest == 0.0) {
+            let old = pictures.newest;
+            pictures.newest = 1 - old;
+            let mut pass = begin(encoder, &pictures.views[pictures.newest]);
             pass.set_pipeline(&self.warp);
             pass.set_bind_group(0, &pictures.groups[old], &[]);
             pass.draw(0..3, 0..1);
@@ -349,10 +441,22 @@ impl Renderer {
                 pass.draw(0..strokes.len() as u32, 0..1);
             }
         }
-        let mut pass = begin(encoder, target);
-        pass.set_pipeline(&self.present);
-        pass.set_bind_group(0, &pictures.groups[new], &[]);
-        pass.draw(0..3, 0..1);
+        {
+            let mut pass = begin(encoder, target);
+            pass.set_pipeline(&self.present);
+            pass.set_bind_group(0, &pictures.groups[pictures.newest], &[]);
+            pass.draw(0..3, 0..1);
+        }
+        // The buffers come back for the frame after next, once this one is on its way.
+        self.uploads.finish_and_recall_on_submit(encoder);
+    }
+}
+
+/// Waits until the GPU is done with a frame, on DX12 only. With Vulkan this ends the program if the
+/// device was lost, while DX12 calls everything on a lost device done.
+fn wait_for(gpu: &Gpu, frame: Option<wgpu::SubmissionIndex>) {
+    if frame.is_some() && gpu.backend == wgpu::Backends::DX12 {
+        let _ = gpu.device.poll(wgpu::PollType::Wait { submission_index: frame, timeout: Some(PATIENCE) });
     }
 }
 

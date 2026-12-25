@@ -26,6 +26,10 @@ pub const CURRENT: Version = Version::parse_or_zero(env!("CARGO_PKG_VERSION"));
 
 const RELEASES: &str = "https://github.com/MagicInUse/stipple/releases";
 /// The public half of the key that updates are signed with, in hexadecimal.
+///
+/// The file can hold more than one, each on a line of its own, and an update signed with any of
+/// them counts. That is how the key gets replaced: a release adds the new one as a second line,
+/// later releases are signed with it, and once everyone has had time to update the old line goes.
 const KEY: &str = include_str!("../packaging/update-key.pub");
 /// Builds for trying out updates look elsewhere. These are read while compiling, not while running.
 const TEST_RELEASES: Option<&str> = option_env!("STIPPLE_TEST_RELEASES");
@@ -145,14 +149,14 @@ impl Updater {
     /// None if this build can't update itself.
     pub fn start(updates: Updates) -> Option<Self> {
         let (download, inside) = DOWNLOAD?;
-        let key = public_key(TEST_KEY.unwrap_or(KEY))?;
+        let keys = public_keys(TEST_KEY.unwrap_or(KEY))?;
         if cfg!(debug_assertions) && TEST_RELEASES.is_none() {
             return None;
         }
         let shared = Arc::new(Shared { by_itself: updates.by_itself().into(), ..Default::default() });
         let mut worker = Worker {
             shared: shared.clone(),
-            key,
+            keys,
             releases: TEST_RELEASES.unwrap_or(RELEASES),
             download,
             inside,
@@ -206,7 +210,7 @@ struct Manifest {
 
 struct Worker {
     shared: Arc<Shared>,
-    key: [u8; 32],
+    keys: Vec<[u8; 32]>,
     releases: &'static str,
     download: &'static str,
     inside: &'static str,
@@ -265,7 +269,7 @@ impl Worker {
             return Ok(());
         };
         let signature = self.get(&agent, &format!("{latest}.sig"), MANIFEST_LIMIT)?.ok_or("the update is not signed")?;
-        let (version, hash) = read_manifest(&self.key, &text, &signature, self.download)?;
+        let (version, hash) = read_manifest(&self.keys, &text, &signature, self.download)?;
         if version <= self.seen {
             return Ok(());
         }
@@ -357,8 +361,10 @@ fn agent(https_only: bool) -> ureq::Agent {
         .into()
 }
 
-fn public_key(text: &str) -> Option<[u8; 32]> {
-    unhex(text.trim())
+/// One key on each line. None if there is none, or if a line is something else.
+fn public_keys(text: &str) -> Option<Vec<[u8; 32]>> {
+    let keys: Vec<_> = text.lines().map(str::trim).filter(|line| !line.is_empty()).map(unhex).collect::<Option<_>>()?;
+    (!keys.is_empty()).then_some(keys)
 }
 
 fn unhex(text: &str) -> Option<[u8; 32]> {
@@ -373,11 +379,13 @@ fn unhex(text: &str) -> Option<[u8; 32]> {
     Some(bytes)
 }
 
-/// The version of a release and the hash of our download, if the key's owner really said so.
-fn read_manifest(key: &[u8; 32], text: &[u8], signature: &[u8], download: &str) -> Result<(Version, [u8; 32]), String> {
-    ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, key)
-        .verify(text, signature)
-        .map_err(|_| "the update has a wrong signature")?;
+/// The version of a release and the hash of our download, if the owner of one of the keys really
+/// said so.
+fn read_manifest(keys: &[[u8; 32]], text: &[u8], signature: &[u8], download: &str) -> Result<(Version, [u8; 32]), String> {
+    let signed_with = |key| ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, key).verify(text, signature).is_ok();
+    if !keys.iter().any(signed_with) {
+        return Err("the update has a wrong signature".into());
+    }
     let manifest: Manifest = serde_json::from_slice(text).map_err(|e| e.to_string())?;
     let version = Version::parse(&manifest.version).ok_or("the update has no proper version")?;
     let hash = manifest.files.get(download).ok_or("the update is not for this system")?;
@@ -574,9 +582,25 @@ mod tests {
         let (pair, public) = key();
         let text = manifest("1.2.3");
         let signature = pair.sign(&text);
-        let read = read_manifest(&public, &text, signature.as_ref(), "a.zip").unwrap();
+        let read = read_manifest(&[public], &text, signature.as_ref(), "a.zip").unwrap();
         assert_eq!(read, (Version([1, 2, 3]), [0x0f; 32]));
-        assert!(read_manifest(&public, &text, signature.as_ref(), "b.zip").is_err());
+        assert!(read_manifest(&[public], &text, signature.as_ref(), "b.zip").is_err());
+    }
+
+    #[test]
+    fn a_new_key_can_take_over_from_the_old_one() {
+        let (old, new) = (key(), Ed25519KeyPair::from_seed_unchecked(&[9; 32]).unwrap());
+        let hex = |key: &[u8]| key.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+        let both = public_keys(&format!("{}\n{}\n", hex(&old.1), hex(new.public_key().as_ref()))).unwrap();
+        let text = manifest("1.2.3");
+        for signature in [old.0.sign(&text), new.sign(&text)] {
+            assert!(read_manifest(&both, &text, signature.as_ref(), "a.zip").is_ok());
+        }
+        assert!(read_manifest(&both[..1], &text, new.sign(&text).as_ref(), "a.zip").is_err());
+        assert!(read_manifest(&[], &text, old.0.sign(&text).as_ref(), "a.zip").is_err());
+        // A file with a broken line in it holds no keys at all, rather than fewer.
+        assert_eq!(public_keys(&format!("{}\nnot a key\n", hex(&old.1))), None);
+        assert_eq!(public_keys(" \n"), None);
     }
 
     #[test]
@@ -584,10 +608,10 @@ mod tests {
         let (pair, public) = key();
         let text = manifest("1.2.3");
         let signature = pair.sign(&text);
-        assert!(read_manifest(&public, &manifest("1.2.4"), signature.as_ref(), "a.zip").is_err());
-        assert!(read_manifest(&public, &text, &[], "a.zip").is_err());
+        assert!(read_manifest(&[public], &manifest("1.2.4"), signature.as_ref(), "a.zip").is_err());
+        assert!(read_manifest(&[public], &text, &[], "a.zip").is_err());
         let other = Ed25519KeyPair::from_seed_unchecked(&[8; 32]).unwrap();
-        assert!(read_manifest(&public, &text, other.sign(&text).as_ref(), "a.zip").is_err());
+        assert!(read_manifest(&[public], &text, other.sign(&text).as_ref(), "a.zip").is_err());
     }
 
     /// Needs the internet: `cargo test -- --ignored github`.
@@ -595,7 +619,7 @@ mod tests {
     #[ignore]
     fn github_hands_out_downloads() {
         let shared = Arc::new(Shared { asked: true.into(), ..Default::default() });
-        let worker = Worker { shared, key: key().1, releases: RELEASES, download: "", inside: "", seen: CURRENT };
+        let worker = Worker { shared, keys: vec![key().1], releases: RELEASES, download: "", inside: "", seen: CURRENT };
         let get = |file: &str| worker.get(&agent(true), &format!("{RELEASES}/latest/download/{file}"), MANIFEST_LIMIT).unwrap();
         assert!(get("Stipple-windows.zip.sha256").unwrap().ends_with(b"Stipple-windows.zip\n"));
         assert_eq!(get("not-there.txt"), None);
@@ -603,7 +627,7 @@ mod tests {
 
     #[test]
     fn the_key_is_whole_or_absent() {
-        assert!(KEY.trim().is_empty() || public_key(KEY).is_some());
+        assert!(KEY.trim().is_empty() || public_keys(KEY).is_some());
     }
 
     #[test]

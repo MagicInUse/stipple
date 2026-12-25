@@ -113,7 +113,8 @@ pub fn set_starts_with_system(on: bool) -> io::Result<()> {
         Some(path) => path.into(),
         None => crate::update::program().ok_or(io::ErrorKind::NotFound)?.to_path_buf(),
     };
-    let program = program.to_str().ok_or(io::ErrorKind::InvalidData)?;
+    // A line break in the path would start a line of its own in the file, which could say anything.
+    let program = program.to_str().filter(|p| !p.contains(char::is_control)).ok_or(io::ErrorKind::InvalidData)?;
     std::fs::create_dir_all(file.parent().unwrap())?;
     std::fs::write(file, format!("[Desktop Entry]\nType=Application\nName=Stipple\nIcon={ID}\nExec={}\n", quoted(program)))
 }

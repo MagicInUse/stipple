@@ -87,13 +87,13 @@ mod imp {
     use std::thread::JoinHandle;
 
     use wasapi::{AudioClient, DeviceEnumerator, Direction, SampleType, SessionState, StreamMode, WaveFormat};
-    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE, STILL_ACTIVE};
     use windows_sys::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
     };
     use windows_sys::Win32::System::Threading::{
-        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
     };
 
     use super::{App, Process, choose, owner, part};
@@ -166,6 +166,20 @@ mod imp {
 
     pub fn find(exe: &str, current: Option<u32>) -> Option<u32> {
         choose(&processes(), &playing(), exe, current)
+    }
+
+    /// Whether the process is still there. None where Windows doesn't let us ask.
+    pub fn running(pid: u32) -> Option<bool> {
+        unsafe {
+            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if process.is_null() {
+                return None;
+            }
+            let mut code = 0;
+            let ok = GetExitCodeProcess(process, &mut code);
+            CloseHandle(process);
+            (ok != 0).then_some(code == STILL_ACTIVE as u32)
+        }
     }
 
     /// The product description stored in the exe, such as "Google Chrome".
