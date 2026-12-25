@@ -36,10 +36,20 @@ up. Leave it in a small window, or run it full screen on a spare monitor all day
     <td width="33%" align="center"><img src="docs/vines.jpg" alt="Vines"><br>Vines</td>
     <td width="33%" align="center"><img src="docs/fireflies.jpg" alt="Fireflies"><br>Fireflies</td>
   </tr>
+  <tr>
+    <td width="33%" align="center"><img src="docs/spirograph.jpg" alt="Spirograph"><br>Spirograph</td>
+    <td width="33%" align="center"><img src="docs/attractor.jpg" alt="Attractor"><br>Attractor</td>
+    <td width="33%" align="center"><img src="docs/waterfall.jpg" alt="Waterfall"><br>Waterfall</td>
+  </tr>
+  <tr>
+    <td width="33%" align="center"><img src="docs/sunflower.jpg" alt="Sunflower"><br>Sunflower</td>
+    <td width="33%" align="center"><img src="docs/vectorscope.jpg" alt="Vectorscope"><br>Vectorscope</td>
+    <td width="33%" align="center"><img src="docs/epicycles.jpg" alt="Epicycles"><br>Epicycles</td>
+  </tr>
 </table>
 
-These are screenshots of the app playing along to real music. The one at the top is Loops, and there
-are 13 scenes in all.
+These are pictures straight from the app, playing along to real music, or in the last two rows to its
+built-in test track. The one at the top is Loops, and there are 19 scenes in all.
 
 ## Get started
 
