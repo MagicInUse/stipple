@@ -4817,7 +4817,7 @@ SOFTWARE.
 MIT License
 
 Used by:
-  stipple 0.6.0 (https://github.com/MagicInUse/stipple)
+  stipple 0.7.0 (https://github.com/MagicInUse/stipple)
 --------------------------------------------------------------------------------
 
 MIT License
