@@ -41,6 +41,9 @@ const NOTICE_SHOWS_FOR: Duration = Duration::from_secs(60);
 const NOTICE_PAUSE: Duration = Duration::from_secs(1);
 /// Without music for this long, the panel for changing scenes gets something to show.
 const PREVIEW_AFTER: f32 = 1.5;
+/// The panel closes when nobody has touched Stipple for this long. Left open it would burn in, and
+/// keep the picture from going dark and new versions from starting.
+const PANEL_SHOWS_FOR: Duration = Duration::from_secs(5 * 60);
 const EDGE: f64 = 7.0;
 /// Restarting for a new version waits until nothing has played, and nobody has touched Stipple, for
 /// this long, so that hardly anyone notices.
@@ -250,7 +253,22 @@ struct Graphics {
     surface: wgpu::Surface<'static>,
     renderer: Renderer,
     egui_renderer: egui_wgpu::Renderer,
+    still: Option<Still>,
     gpu: Gpu,
+}
+
+/// The interface as it was drawn last. Its buffers are still on the GPU, so while nothing changes in
+/// the open panel it can be drawn again as it is.
+///
+/// Besides less work, that matters because `egui_wgpu` makes two buffers and throws them away every
+/// time it runs, and an Intel driver loses memory with each (see `Renderer::uploads`).
+struct Still {
+    jobs: Vec<egui::ClippedPrimitive>,
+    screen: egui_wgpu::ScreenDescriptor,
+    /// What the panel shows that can change without a click or key.
+    shows: (Scene, bool),
+    /// When egui wants to run again by itself, for example for a blinking cursor.
+    until: Option<Instant>,
 }
 
 fn start_graphics(
@@ -293,7 +311,7 @@ fn start_graphics(
     if gpu.is_lost() {
         return Err("the graphics device was lost soon".into());
     }
-    Ok((Graphics { surface, renderer, egui_renderer, gpu }, config))
+    Ok((Graphics { surface, renderer, egui_renderer, still: None, gpu }, config))
 }
 
 /// Whether to accept drawing in software, for each round of trying.
@@ -480,6 +498,10 @@ impl Screen {
     /// Returns true when the program should end.
     fn on_event(&mut self, event: WindowEvent) -> bool {
         let taken = self.egui.on_window_event(&self.window, &event).consumed;
+        // Typing and scrolling in the panel is use too.
+        if taken && matches!(event, WindowEvent::KeyboardInput { .. } | WindowEvent::MouseWheel { .. }) {
+            self.last_used = Instant::now();
+        }
         match event {
             WindowEvent::CloseRequested => return true,
             WindowEvent::Resized(size) => {
@@ -724,6 +746,9 @@ impl Screen {
         }
         let dt = (now - self.last_frame).as_secs_f32().clamp(0.001, 0.1);
         self.last_frame = now;
+        if now - self.last_used > PANEL_SHOWS_FOR {
+            self.panel.open = false;
+        }
         self.listen(dt);
 
         let quiet = self.audio.silent_for > QUIET_AFTER && self.settings.fade_when_quiet;
@@ -923,7 +948,7 @@ impl Screen {
 
         // Input still has to reach egui while nothing of it is on screen.
         let run_ui = needs_ui || self.ui_visible || !self.egui.egui_input().events.is_empty();
-        let actions = if run_ui { self.draw_ui(&mut encoder, &view) } else { Vec::new() };
+        let actions = if run_ui && !self.draw_still(&mut encoder, &view) { self.draw_ui(&mut encoder, &view) } else { Vec::new() };
         let Some(Graphics { gpu, renderer, .. }) = &mut self.graphics else { return false };
         renderer.submit(gpu, encoder);
         self.window.pre_present_notify();
@@ -962,7 +987,38 @@ impl Screen {
         quit
     }
 
+    /// Whether the panel is all there is to draw. Everything else comes and goes by itself.
+    fn panel_alone(&mut self) -> bool {
+        let now = Instant::now();
+        self.panel.open
+            && !self.menu_open
+            && now >= self.name_until
+            && now >= self.message_until
+            && self.notice(now).is_none()
+            && self.hint().is_none()
+    }
+
+    /// Draws the panel again as it was, if nothing about it has changed. Returns whether it did.
+    fn draw_still(&mut self, encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView) -> bool {
+        let now = Instant::now();
+        let same = self.panel_alone() && self.egui.egui_input().events.is_empty();
+        let shows = (self.stage.scene, self.preview.is_some());
+        let size = [self.config.width, self.config.height];
+        let Some(Graphics { egui_renderer, still, .. }) = &mut self.graphics else { return false };
+        match still {
+            Some(s) if same && s.shows == shows && s.screen.size_in_pixels == size && s.until.is_none_or(|t| now < t) => {
+                egui_renderer.render(&mut interface_pass(encoder, view), &s.jobs, &s.screen);
+                true
+            }
+            _ => {
+                *still = None;
+                false
+            }
+        }
+    }
+
     fn draw_ui(&mut self, encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView) -> Vec<Action> {
+        let alone = self.panel_alone();
         let input = self.egui.take_egui_input(&self.window);
         let context = self.egui.egui_ctx().clone();
         let before = self.settings.clone();
@@ -1059,6 +1115,7 @@ impl Screen {
         if self.edge_under_pointer().is_none() {
             self.egui.handle_platform_output(&self.window, output.platform_output);
         }
+        let again = output.viewport_output.get(&ViewportId::ROOT).map_or(Duration::ZERO, |v| v.repaint_delay);
         let jobs = context.tessellate(output.shapes, output.pixels_per_point);
         self.ui_visible = !jobs.is_empty();
         let screen = egui_wgpu::ScreenDescriptor {
@@ -1066,31 +1123,19 @@ impl Screen {
             pixels_per_point: output.pixels_per_point,
         };
         let mut textures = output.textures_delta;
-        let Some(Graphics { gpu, egui_renderer, .. }) = &mut self.graphics else { return actions };
+        let Some(Graphics { gpu, egui_renderer, still, .. }) = &mut self.graphics else { return actions };
         for (id, deltas) in &textures.set {
             for delta in deltas {
                 egui_renderer.update_texture(&gpu.device, &gpu.queue, *id, delta);
             }
         }
         egui_renderer.update_buffers(&gpu.device, &gpu.queue, encoder, &jobs, &screen);
-        let mut pass = encoder
-            .begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("menu"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
-                })],
-                ..Default::default()
-            })
-            .forget_lifetime();
-        egui_renderer.render(&mut pass, &jobs, &screen);
-        drop(pass);
+        egui_renderer.render(&mut interface_pass(encoder, view), &jobs, &screen);
         for id in &textures.free {
             egui_renderer.free_texture(id);
         }
         textures.clear();
+        *still = (alone && !menu_open).then(|| Still { jobs, screen, shows: (self.stage.scene, preview), until: Instant::now().checked_add(again) });
         actions
     }
 
@@ -1122,6 +1167,21 @@ impl Screen {
             self.last_shuffle = Instant::now();
         }
     }
+}
+
+fn interface_pass(encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView) -> wgpu::RenderPass<'static> {
+    encoder
+        .begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("menu"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+            })],
+            ..Default::default()
+        })
+        .forget_lifetime()
 }
 
 fn source_menu(ui: &mut egui::Ui, source: &mut Source, available: &Available) {

@@ -214,7 +214,11 @@ const READY: [(&str, [u32; STOPS]); 15] = [
 
 /// The palettes that come with Stipple.
 pub fn ready() -> impl Iterator<Item = Palette> {
-    READY.iter().map(|(name, colors)| Palette { name: (*name).into(), tones: colors.map(Tone::from_number) })
+    READY.iter().map(make)
+}
+
+fn make((name, colors): &(&str, [u32; STOPS])) -> Palette {
+    Palette { name: (*name).into(), tones: colors.map(Tone::from_number) }
 }
 
 /// Which palette is in use.
@@ -276,7 +280,7 @@ impl Colors {
     pub fn palette(&self) -> Palette {
         match &self.pick {
             Pick::Own(i) => self.own.get(*i).cloned(),
-            Pick::Ready(name) => ready().find(|p| p.name == *name),
+            Pick::Ready(name) => READY.iter().find(|(known, _)| known == name).map(make),
         }
         .unwrap_or_else(|| ready().next().unwrap())
     }
