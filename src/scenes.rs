@@ -6,8 +6,9 @@ use std::f32::consts::{PI, TAU};
 
 use bytemuck::{Pod, Zeroable};
 
-use crate::analysis::{Analysis, N};
+use crate::analysis::{Analysis, N, reach};
 use crate::gpu::Frame;
+use crate::style::{Colors, Ink, Motion};
 
 /// Matches `Look` in shader.wgsl.
 #[repr(C)]
@@ -36,6 +37,13 @@ pub struct Look {
     pub cycling: f32,
     pub vignette: f32,
     pub hole: f32,
+    /// How often the palette repeats from left to right.
+    pub across: f32,
+    /// 0 colours the bars with the three below, 1 with the palette: upwards, or with `bar_across`
+    /// from left to right.
+    pub bar_mix: f32,
+    pub bar_across: f32,
+    pub pad: f32,
     pub palette: [[f32; 4]; 5],
     pub bar_low: [f32; 4],
     pub bar_high: [f32; 4],
@@ -64,6 +72,10 @@ impl Look {
             cycling: 1.0,
             vignette: 0.25,
             hole: 0.0,
+            across: 0.0,
+            bar_mix: 0.0,
+            bar_across: 0.0,
+            pad: 0.0,
             palette: [[0.0; 4]; 5],
             bar_low: [0.0; 4],
             bar_high: [0.0; 4],
@@ -97,7 +109,7 @@ struct Pen<'a> {
 }
 
 type P = [f32; 2];
-type Rgb = [f32; 3];
+pub type Rgb = [f32; 3];
 
 impl Pen<'_> {
     fn line(&mut self, a: P, b: P, radius: f32, color: Rgb) {
@@ -146,13 +158,6 @@ const fn rgb(hex: u32) -> [f32; 4] {
 
 const fn palette(stops: [u32; 5]) -> [[f32; 4]; 5] {
     [rgb(stops[0]), rgb(stops[1]), rgb(stops[2]), rgb(stops[3]), rgb(stops[4])]
-}
-
-fn hue(h: f32, saturation: f32, value: f32) -> Rgb {
-    [0.0, 2.0 / 3.0, 1.0 / 3.0].map(|offset| {
-        let k = ((h + offset).rem_euclid(1.0) * 6.0 - 3.0).abs() - 1.0;
-        value * (1.0 - saturation + saturation * k.clamp(0.0, 1.0))
-    })
 }
 
 fn polar(angle: f32, r: f32) -> P {
@@ -426,6 +431,15 @@ const FALL: f32 = 2.0 / 360.0;
 /// curve closes, and how many points the curve has then.
 const GEARS: [(f32, f32); 8] = [(3.0, 8.0), (5.0, 12.0), (3.0, 7.0), (5.0, 14.0), (4.0, 9.0), (3.0, 10.0), (5.0, 11.0), (4.0, 15.0)];
 
+/// Numbers that only grow lose their small steps after days, and then the picture stands still. So
+/// `flow` and `spin` start over here, where nothing shows of it as long as they are only used in
+/// angles, times a number with at most three decimals.
+const TURNS: f32 = TAU * 1000.0;
+/// The same for places on the colour wheel, times a number with at most three decimals.
+const TINTS: f32 = 1000.0;
+/// And for places in the palette, times one with at most two, which is what `cycling` has.
+const CYCLES: f32 = 100.0;
+
 struct Firefly {
     at: P,
     speed: P,
@@ -439,6 +453,8 @@ struct State {
     time: f32,
     flow: f32,
     cycle: f32,
+    /// Like `flow`, for colours. It has its own speed.
+    tint: f32,
     /// Slow random values in -1..1 that pick a new target every few beats.
     morph: [f32; 6],
     morph_to: [f32; 6],
@@ -464,11 +480,14 @@ impl State {
         (self.random >> 8) as f32 / (1 << 24) as f32
     }
 
-    fn advance(&mut self, a: &Analysis, dt: f32) {
+    /// `color_dt` is the time that passes for colours.
+    fn advance(&mut self, a: &Analysis, dt: f32, color_dt: f32) {
+        let pace = 0.25 + 0.9 * a.volume + 0.5 * a.beat;
         self.time = (self.time + dt) % 3600.0;
-        self.flow += dt * (0.25 + 0.9 * a.volume + 0.5 * a.beat);
-        self.cycle = (self.cycle + dt * (0.02 + 0.10 * a.volume)).fract();
-        self.spin += dt * (0.2 + 0.5 * a.mid);
+        self.flow = (self.flow + dt * pace) % TURNS;
+        self.spin = (self.spin + dt * (0.2 + 0.5 * a.mid)) % TURNS;
+        self.tint = (self.tint + color_dt * pace) % TINTS;
+        self.cycle = (self.cycle + color_dt * (0.02 + 0.10 * a.volume)) % CYCLES;
         self.until_morph -= dt;
         if self.until_morph < 0.0 && (a.on_beat || self.until_morph < -4.0) {
             self.until_morph = 5.0 + 6.0 * self.random();
@@ -503,6 +522,7 @@ impl Stage {
             time: 0.0,
             flow: 0.0,
             cycle: 0.0,
+            tint: 0.0,
             morph: [0.0; 6],
             morph_to: [0.0; 6],
             until_morph: 0.0,
@@ -552,22 +572,38 @@ impl Stage {
         others[(self.state.random() * others.len() as f32) as usize % others.len()]
     }
 
-    pub fn frame(&mut self, a: &Analysis, size: [f32; 2], dt: f32, brightness: f32) -> (Frame, &[Vertex]) {
-        self.state.advance(a, dt);
+    pub fn frame(
+        &mut self,
+        a: &Analysis,
+        size: [f32; 2],
+        dt: f32,
+        brightness: f32,
+        motion: &Motion,
+        colors: &Colors,
+    ) -> (Frame, &[Vertex]) {
+        let pace = dt * motion.speed;
+        self.state.advance(a, pace, dt * colors.speed);
+        let ink = colors.ink();
+        let looks = |scene: Scene, state: &State| {
+            let mut look = scene.look(a, state);
+            motion.steer(&mut look);
+            ink.dress(&mut look);
+            look
+        };
         let aspect = size[0] / size[1];
-        let mut look = self.scene.look(a, &self.state);
+        let mut look = looks(self.scene, &self.state);
         let mut strength = 1.0;
         self.strokes.clear();
         if let Some((from, progress)) = self.previous {
             let progress = progress + dt / BLEND_SECONDS;
             let t = progress.min(1.0);
             let t = t * t * (3.0 - 2.0 * t);
-            look = from.look(a, &self.state).blend(&look, t);
+            look = looks(from, &self.state).blend(&look, t);
             strength = t;
-            draw(from, a, &mut self.state, aspect, dt, &mut Pen { out: &mut self.strokes, strength: 1.0 - t });
+            draw(from, a, &mut self.state, &ink, aspect, pace, &mut Pen { out: &mut self.strokes, strength: 1.0 - t });
             self.previous = (progress < 1.0).then_some((from, progress));
         }
-        draw(self.scene, a, &mut self.state, aspect, dt, &mut Pen { out: &mut self.strokes, strength });
+        draw(self.scene, a, &mut self.state, &ink, aspect, pace, &mut Pen { out: &mut self.strokes, strength });
 
         let frame = Frame {
             size,
@@ -619,18 +655,18 @@ fn beside([a, b, c, d]: [f32; 4], at: f32) -> [f32; 4] {
     [a + off, b - off, c + off, d + off]
 }
 
-fn draw(scene: Scene, a: &Analysis, s: &mut State, aspect: f32, dt: f32, pen: &mut Pen) {
+fn draw(scene: Scene, a: &Analysis, s: &mut State, ink: &Ink, aspect: f32, dt: f32, pen: &mut Pen) {
     let t = s.flow;
+    let tint = s.tint;
     let [left, right] = &a.wave;
     // Strokes fade away with the music instead of leaving a static line on screen.
     let life = (a.volume * 6.0).min(1.0);
     match scene {
         Scene::Equalizer | Scene::Haze | Scene::Bonfire => {}
         Scene::Waveform => {
-            let color = [0.16, 1.0, 0.30];
-            let points = (0..N).map(|i| {
+                        let points = (0..N).map(|i| {
                 let x = i as f32 / (N - 1) as f32 * 2.0 - 1.0;
-                ([x * aspect * 1.01, (left[i] + right[i]) * 0.72], color)
+                ([x * aspect * 1.01, (left[i] + right[i]) * 0.72], ink.instead_of([0.16, 1.0, 0.30], x * 0.4 + tint * 0.05))
             });
             pen.path(points, 0.011);
         }
@@ -643,7 +679,7 @@ fn draw(scene: Scene, a: &Analysis, s: &mut State, aspect: f32, dt: f32, pen: &m
                 let turn = s.spin * [0.6, -0.8, 0.45][k] + kf * TAU / 3.0;
                 let size = 0.30 + 0.12 * kf + 0.12 * s.morph[(k + 3) % 6] + 0.12 * a.beat;
                 let centre = polar(t * [0.31, -0.23, 0.17][k] + kf * 2.1, 0.32 * s.morph[(k + 4) % 6]);
-                let tone = t * 0.05 + kf * 0.23;
+                let tone = tint * 0.05 + kf * 0.23;
                 let (sin, cos) = turn.sin_cos();
                 let points = ring(wave, 200, |x, v| {
                     let angle = x * TAU;
@@ -655,42 +691,42 @@ fn draw(scene: Scene, a: &Analysis, s: &mut State, aspect: f32, dt: f32, pen: &m
                     [p[0] * cos - p[1] * sin + centre[0], p[0] * sin + p[1] * cos + centre[1]]
                 });
                 let points = points.enumerate().map(|(i, p)| {
-                    (p, hue(tone + (i as f32 / 200.0 * TAU).sin() * 0.12, 0.85, 0.9 * life))
+                    (p, ink.at(tone + (i as f32 / 200.0 * TAU).sin() * 0.12, 0.85, 0.9 * life))
                 });
                 pen.path(points, 0.009 + 0.006 * a.beat);
             }
             // Sparks thrown outwards on treble.
             for i in 0..10 {
                 let angle = i as f32 / 10.0 * TAU + s.spin * 1.3;
-                let v = a.band(0.55 + 0.04 * i as f32);
-                let r = 0.25 + v * 0.9;
-                pen.dot(polar(angle, r), 0.012 + 0.03 * v, hue(t * 0.05 + 0.5, 0.35, v * 1.6 * life));
+                let (v, push) = a.push(0.55 + 0.04 * i as f32);
+                let r = 0.25 + push * 0.9;
+                pen.dot(polar(angle, r), 0.012 + 0.03 * push, ink.at(tint * 0.05 + 0.5, 0.35, v * 1.6 * life));
             }
         }
         Scene::Tunnel => {
             let points = ring(left, 220, |x, v| polar(x * TAU + s.spin, 0.16 + 0.10 * a.bass + v * 0.20));
             pen.path(points.map(|p| (p, [1.3 * life; 3])), 0.013);
             for i in 0..5 {
-                let v = a.band(0.1 + 0.18 * i as f32);
+                let (v, push) = a.push(0.1 + 0.18 * i as f32);
                 let angle = i as f32 / 5.0 * TAU - s.spin * 1.7;
-                pen.dot(polar(angle, 0.42), 0.02 + 0.06 * v, [v * 1.5 * life; 3]);
+                pen.dot(polar(angle, 0.42), 0.02 + 0.06 * push, [v * 1.5 * life; 3]);
             }
         }
         Scene::Mirrors => {
             for i in 0..7 {
                 let k = i as f32;
-                let v = a.band(0.06 + 0.14 * k);
+                let (v, push) = a.push(0.06 + 0.14 * k);
                 let at = |t: f32| {
                     [
                         (t * (0.37 + 0.05 * k) + k * 1.9).sin() * 0.75 + 0.25,
                         (t * (0.29 + 0.07 * k) + k * 0.8).cos() * 0.45,
                     ]
                 };
-                pen.line(at(t), at(t + 0.35), 0.012 + 0.05 * v, hue(k / 7.0 + t * 0.03, 0.8, (0.15 + 1.2 * v) * life));
+                pen.line(at(t), at(t + 0.35), 0.012 + 0.05 * push, ink.at(k / 7.0 + tint * 0.03, 0.8, (0.15 + 1.2 * v) * life));
             }
             let points = (0..160).map(|i| {
                 let x = i as f32 / 159.0;
-                ([x * 1.6, left[i * 3] * 0.35], hue(x + t * 0.06, 0.6, 0.9 * life))
+                ([x * 1.6, left[i * 3] * 0.35], ink.at(x + tint * 0.06, 0.6, 0.9 * life))
             });
             pen.path(points, 0.008);
         }
@@ -699,22 +735,22 @@ fn draw(scene: Scene, a: &Analysis, s: &mut State, aspect: f32, dt: f32, pen: &m
             let points = ring(left, 260, |x, v| polar(x * TAU - s.spin * 0.5, rim + v * 0.30));
             pen.path(points.map(|p| (p, [1.1 * life; 3])), 0.024);
             for i in 0..24 {
-                let v = a.band(i as f32 / 24.0);
+                let (v, push) = a.push(i as f32 / 24.0);
                 let angle = i as f32 / 24.0 * TAU + s.spin * 0.8;
-                pen.dot(polar(angle, 0.75 + 0.45 * v), 0.012 + 0.045 * v, [v * 1.8 * life; 3]);
+                pen.dot(polar(angle, 0.75 + 0.45 * push), 0.012 + 0.045 * push, [v * 1.8 * life; 3]);
             }
         }
         Scene::Orbits => {
             for i in 0..9 {
                 let k = i as f32;
-                let v = a.band(0.03 + 0.105 * k);
+                let (v, push) = a.push(0.03 + 0.105 * k);
                 let orbit = t * (0.55 - 0.05 * k) * if i % 2 == 0 { 1.0 } else { -1.0 } + k * 0.7;
                 let centre = [
                     orbit.cos() * (0.20 + 0.065 * k) * aspect.min(1.6),
                     (orbit * 1.3).sin() * (0.15 + 0.07 * k),
                 ];
-                let r = 0.07 + 0.36 * v;
-                let color = hue(k / 9.0 + t * 0.04, 0.85, (0.15 + 1.1 * v) * life);
+                let r = 0.07 + 0.36 * push;
+                let color = ink.at(k / 9.0 + tint * 0.04, 0.85, (0.15 + 1.1 * v) * life);
                 pen.path((0..=40).map(|j| {
                     let p = polar(j as f32 / 40.0 * TAU, r);
                     ([p[0] + centre[0], p[1] + centre[1]], color)
@@ -736,23 +772,23 @@ fn draw(scene: Scene, a: &Analysis, s: &mut State, aspect: f32, dt: f32, pen: &m
         Scene::SoftLights => {
             for i in 0..6 {
                 let k = i as f32;
-                let v = a.band(0.04 + 0.13 * k);
+                let (v, push) = a.push(0.04 + 0.13 * k);
                 let at = [
                     (t * (0.13 + 0.021 * k) + k * 2.4).sin() * aspect * 0.8,
                     (t * (0.17 - 0.013 * k) + k * 1.3).cos() * 0.75,
                 ];
-                pen.dot(at, 0.32 + 0.45 * v, hue(0.5 + 0.07 * k + 0.05 * (t * 0.2).sin(), 0.75, (0.10 + 0.8 * v) * life));
+                pen.dot(at, 0.32 + 0.45 * push, ink.at(0.5 + 0.07 * k + 0.05 * (TAU * tint * 0.032).sin(), 0.75, (0.10 + 0.8 * v) * life));
             }
         }
         Scene::Fireflies => {
-            let kick = if a.on_beat { 0.45 } else { 0.0 };
+            let kick = if a.on_beat { 0.45 * a.force.sqrt() } else { 0.0 };
             for f in &mut s.fireflies {
                 let [x, y] = f.at;
                 let r = (x * x + y * y).sqrt().max(0.05);
-                let v = a.band(f.band * 0.95);
+                let (v, push) = a.push(f.band * 0.95);
                 // Orbit the centre, get pushed out by beats, and drift home again.
                 let pull = (r - (0.18 + 0.75 * f.hue)) * 2.6;
-                let around = 0.55 + 0.9 * v;
+                let around = 0.55 + 0.9 * push;
                 let sway = [(y * 3.0 + t * 0.8 + f.hue * 6.0).sin(), (x * 3.0 - t * 0.7 + f.hue * 9.0).cos()];
                 let want = [
                     -y / r * around - x / r * pull + sway[0] * 0.25,
@@ -761,12 +797,12 @@ fn draw(scene: Scene, a: &Analysis, s: &mut State, aspect: f32, dt: f32, pen: &m
                 let ease = 1.0 - (-dt * 2.2).exp();
                 for axis in 0..2 {
                     f.speed[axis] += (want[axis] * (0.15 + a.volume) - f.speed[axis]) * ease;
-                    f.speed[axis] += f.at[axis] / r * kick * f.size * (0.4 + v);
+                    f.speed[axis] += f.at[axis] / r * kick * f.size * (0.4 + push);
                     f.at[axis] += f.speed[axis] * dt;
                 }
-                let color = hue(f.band * 0.45 + t * 0.03, 0.7, (0.12 + 1.5 * v) * (0.25 + 0.75 * life));
+                let color = ink.at(f.band * 0.45 + tint * 0.03, 0.7, (0.12 + 1.5 * v) * (0.25 + 0.75 * life));
                 let squash = (aspect / 1.2).clamp(0.6, 1.5);
-                pen.dot([f.at[0] * squash, f.at[1]], (0.010 + 0.026 * v) * (0.6 + f.size), color);
+                pen.dot([f.at[0] * squash, f.at[1]], (0.010 + 0.026 * push) * (0.6 + f.size), color);
             }
         }
         Scene::Starburst => {
@@ -776,13 +812,13 @@ fn draw(scene: Scene, a: &Analysis, s: &mut State, aspect: f32, dt: f32, pen: &m
                 // Mirrored left to right, bass at the top.
                 let side = if i % 2 == 0 { 1.0 } else { -1.0 };
                 let x = (i / 2) as f32 / (COUNT / 2 - 1) as f32;
-                let v = a.band(x * 0.95);
+                let (v, push) = a.push(x * 0.95);
                 let angle = PI / 2.0 + side * x * PI + (t * 0.15).sin() * 0.4;
-                let color = hue(x * 0.65 + t * 0.04, 0.85, (0.15 + 1.1 * v) * life);
-                pen.line(polar(angle, inner), polar(angle, inner + 0.02 + v * 0.75), 0.012, color);
+                let color = ink.at(x * 0.65 + tint * 0.04, 0.85, (0.15 + 1.1 * v) * life);
+                pen.line(polar(angle, inner), polar(angle, inner + 0.02 + push * 0.75), 0.012, color);
             }
             let points = ring(right, 160, |x, v| polar(x * TAU + PI / 2.0, inner * 0.8 + v * 0.07));
-            pen.path(points.map(|p| (p, hue(t * 0.04 + 0.5, 0.4, 0.9 * life))), 0.008);
+            pen.path(points.map(|p| (p, ink.at(tint * 0.04 + 0.5, 0.4, 0.9 * life))), 0.008);
         }
         Scene::Waterfall => {
             const COLUMNS: usize = 220;
@@ -790,7 +826,8 @@ fn draw(scene: Scene, a: &Analysis, s: &mut State, aspect: f32, dt: f32, pen: &m
             let radius = (FALL * dt * 60.0 * 1.6).max(0.012);
             let x = |i: usize| (i as f32 / COLUMNS as f32 * 2.0 - 1.0) * aspect;
             for i in 0..COLUMNS {
-                let v = a.band((i as f32 + 0.5) / COLUMNS as f32);
+                // There is nothing to push here but the light, and not so far that it goes out.
+                let v = reach(a.band((i as f32 + 0.5) / COLUMNS as f32), a.force.sqrt());
                 pen.line([x(i), 0.985], [x(i + 1), 0.985], radius, [v.powf(1.6) * 1.8 * life; 3]);
             }
         }
@@ -801,7 +838,7 @@ fn draw(scene: Scene, a: &Analysis, s: &mut State, aspect: f32, dt: f32, pen: &m
             let point = |i: usize| [right[i] - left[i], left[i] + right[i]];
             let mean = (0..N).map(point).fold([0.0; 2], |sum: P, p| [sum[0] + p[0] * p[0], sum[1] + p[1] * p[1]]);
             for (axis, (size, most)) in [(0.42 * aspect.min(1.3), 9.0), (0.40, 1.6)].into_iter().enumerate() {
-                let want = (size / (mean[axis] / N as f32).sqrt().max(1e-3)).min(most);
+                let want = (size * a.force / (mean[axis] / N as f32).sqrt().max(1e-3)).min(most);
                 s.stretch[axis] += (want - s.stretch[axis]) * (1.0 - (-dt / 0.6).exp());
             }
             let point = |i: usize| {
@@ -815,7 +852,7 @@ fn draw(scene: Scene, a: &Analysis, s: &mut State, aspect: f32, dt: f32, pen: &m
                 // Like the beam in a tube, it lights up less where it is fast.
                 let speed = ((to[0] - from[0]).powi(2) + (to[1] - from[1]).powi(2)).sqrt();
                 let light = (0.22 + 1.0 / (1.0 + speed * 14.0)) * life;
-                pen.line(from, to, 0.007 + 0.003 * a.beat, hue(0.38 + t * 0.02 + 0.8 * speed.min(0.4), 0.8, light));
+                pen.line(from, to, 0.007 + 0.003 * a.beat, ink.at(0.38 + tint * 0.02 + 0.8 * speed.min(0.4), 0.8, light));
             }
         }
         Scene::Epicycles => {
@@ -825,7 +862,7 @@ fn draw(scene: Scene, a: &Analysis, s: &mut State, aspect: f32, dt: f32, pen: &m
             let arms: [(f32, f32, f32); ARMS] = std::array::from_fn(|i| {
                 let k = i as f32 + 1.0;
                 let speed = if i % 2 == 0 { k } else { -k };
-                let length = 0.58 / k * (0.35 + 1.1 * a.band(0.04 + 0.085 * i as f32));
+                let length = 0.58 / k * (0.35 + 1.1 * a.push(0.04 + 0.085 * i as f32).1);
                 (speed, length, k * 0.9 + s.morph[i % 6] * 1.4)
             });
             let turn = s.spin * 0.30;
@@ -842,7 +879,7 @@ fn draw(scene: Scene, a: &Analysis, s: &mut State, aspect: f32, dt: f32, pen: &m
             // The curve the arms are drawing, brightest where they have just been.
             pen.path((0..=POINTS).map(|i| {
                 let x = i as f32 / POINTS as f32;
-                (joint(turn - x * TAU, ARMS), hue(x * 0.7 + t * 0.05, 0.8, (0.32 + 0.95 * (1.0 - x).powi(2)) * life))
+                (joint(turn - x * TAU, ARMS), ink.at(x * 0.7 + tint * 0.05, 0.8, (0.32 + 0.95 * (1.0 - x).powi(2)) * life))
             }), 0.010);
             for (i, &(_, length, _)) in arms.iter().enumerate() {
                 let (from, to) = (joint(turn, i), joint(turn, i + 1));
@@ -878,7 +915,7 @@ fn draw(scene: Scene, a: &Analysis, s: &mut State, aspect: f32, dt: f32, pen: &m
                     let (from, to) = (pen_at(GEARS[gears[0]], x * TAU, reach), pen_at(GEARS[gears[1]], x * TAU, reach));
                     let p = [from[0] + (to[0] - from[0]) * change, from[1] + (to[1] - from[1]) * change];
                     let v = a.band((x * 5.0).fract() * 0.9);
-                    let color = hue(x + tone + t * 0.06, 0.8, (0.20 + 0.95 * v) * life);
+                    let color = ink.at(x + tone + tint * 0.06, 0.8, (0.20 + 0.95 * v) * life);
                     ([(p[0] * cos - p[1] * sin) * size, (p[0] * sin + p[1] * cos) * size], color)
                 }), 0.0055 + 0.003 * a.beat);
             }
@@ -889,16 +926,16 @@ fn draw(scene: Scene, a: &Analysis, s: &mut State, aspect: f32, dt: f32, pen: &m
             let golden = 2.399_963 + s.morph[0] * 0.0022;
             for i in 0..SEEDS {
                 let x = (i as f32 + 0.5) / SEEDS as f32;
-                let v = a.band(x * 0.95);
+                let (v, push) = a.push(x * 0.95);
                 let r = 0.95 * x.sqrt() * (1.0 + 0.03 * a.beat);
-                let color = hue(0.02 + 0.38 * x + t * 0.03, 0.85, (0.22 + 1.5 * v) * life);
-                pen.dot(polar(i as f32 * golden + s.spin * 0.20, r), 0.016 + 0.030 * v, color);
+                let color = ink.at(0.02 + 0.38 * x + tint * 0.03, 0.85, (0.22 + 1.5 * v) * life);
+                pen.dot(polar(i as f32 * golden + s.spin * 0.20, r), 0.016 + 0.030 * push, color);
             }
         }
         Scene::Attractor => {
             const BUNDLES: usize = 6;
             const DOTS: usize = 250;
-            let bass = (a.bass - 1.0).clamp(-1.0, 1.0);
+            let bass = (a.bass - a.force).clamp(-1.0, 1.0);
             let settings = clifford([s.morph[1], s.morph[2], s.morph[3], s.morph[4]], [(t * 0.23).sin(), (t * 0.19).cos(), bass, (t * 0.31).sin()]);
             let wide = 0.42 * (aspect / 1.2).clamp(0.6, 1.5);
             for bundle in 0..BUNDLES {
@@ -907,9 +944,9 @@ fn draw(scene: Scene, a: &Analysis, s: &mut State, aspect: f32, dt: f32, pen: &m
                     let [x, y] = s.wanderer;
                     s.wanderer = jump(s.wanderer, settings);
                     let far = ((s.wanderer[0] - x).powi(2) + (s.wanderer[1] - y).powi(2)).sqrt();
-                    let v = a.band((i % 50) as f32 / 50.0);
+                    let (v, push) = a.push((i % 50) as f32 / 50.0);
                     let light = (0.10 + 0.17 * far.min(3.0) + 0.7 * v) * life;
-                    pen.dot([s.wanderer[0] * wide, s.wanderer[1] * 0.50], 0.0042 + 0.004 * v, [light; 3]);
+                    pen.dot([s.wanderer[0] * wide, s.wanderer[1] * 0.50], 0.0042 + 0.004 * push * a.force, [light; 3]);
                 }
             }
         }
@@ -923,9 +960,10 @@ mod tests {
     use crate::audio::{DEMO_RATE, DemoTrack};
 
     /// Plays the demo track, then silence, and gives every frame to `see`.
-    fn play(scene: Scene, fps: usize, aspect: f32, mut see: impl FnMut(bool, &[Vertex])) {
+    fn play(scene: Scene, fps: usize, aspect: f32, motion: Motion, mut see: impl FnMut(bool, &[Vertex])) {
         let (mut track, mut samples, mut audio) = (DemoTrack::new(), vec![[0.0; 2]; HISTORY], Analysis::new());
         let mut stage = Stage::new(scene, 3);
+        (audio.force, audio.speed) = (motion.force, motion.speed);
         for frame in 0..fps * 10 {
             let playing = frame < fps * 7;
             if playing {
@@ -934,7 +972,7 @@ mod tests {
                 samples.fill([0.0; 2]);
             }
             audio.update(&samples, DEMO_RATE, 1.0 / fps as f32);
-            let (_, strokes) = stage.frame(&audio, [900.0 * aspect, 900.0], 1.0 / fps as f32, 1.0);
+            let (_, strokes) = stage.frame(&audio, [900.0 * aspect, 900.0], 1.0 / fps as f32, 1.0, &motion, &Colors::default());
             see(playing || frame < fps * 9, strokes);
         }
     }
@@ -942,8 +980,13 @@ mod tests {
     #[test]
     fn scenes_draw_a_sane_amount_and_stop_with_the_music() {
         for scene in all() {
-            for (fps, aspect) in [(60, 16.0 / 9.0), (30, 1.08), (30, 0.5)] {
-                play(scene, fps, aspect, |heard, strokes| {
+            let (least, most) = (*Motion::RANGE.start(), *Motion::RANGE.end());
+            for (fps, aspect, motion) in [
+                (60, 16.0 / 9.0, Motion::default()),
+                (30, 1.08, Motion { speed: least, distance: most, force: least }),
+                (30, 0.5, Motion { speed: most, distance: least, force: most }),
+            ] {
+                play(scene, fps, aspect, motion, |heard, strokes| {
                     // Six corners each, and two scenes can blend.
                     assert!(strokes.len() <= 6 * 2000, "{} draws {} strokes", scene.name(), strokes.len() / 6);
                     let sane = |v: &Vertex| v.at.iter().chain(&v.local).chain(&v.color).all(|x| x.is_finite());
@@ -952,6 +995,34 @@ mod tests {
                     let dark = |v: &Vertex| v.color.iter().all(|&c| c < 0.05);
                     assert!(heard || scene == Scene::Waveform || strokes.iter().all(dark), "{} stays lit in silence", scene.name());
                 });
+            }
+        }
+    }
+
+    #[test]
+    fn nothing_jumps_when_the_clocks_start_over() {
+        let (mut track, mut samples, mut audio) = (DemoTrack::new(), vec![[0.0; 2]; HISTORY], Analysis::new());
+        for _ in 0..60 {
+            track.fill(&mut samples, 800);
+            audio.update(&samples, DEMO_RATE, 1.0 / 60.0);
+        }
+        let numbers = |scene: Scene, turns: f32, tints: f32| {
+            let mut stage = Stage::new(scene, 3);
+            (stage.state.flow, stage.state.spin, stage.state.tint) = (1.5 + turns, 0.7 + turns, 3.3 + tints);
+            stage.state.morph = [0.3, -0.6, 0.8, -0.2, 0.5, -0.9];
+            let mut out = Vec::new();
+            draw(scene, &audio, &mut stage.state, &Colors::default().ink(), 1.6, 1.0 / 60.0, &mut Pen { out: &mut out, strength: 1.0 });
+            let look = scene.look(&audio, &stage.state);
+            let mut numbers: Vec<f32> = bytemuck::cast_slice(&[look]).to_vec();
+            // The middle of each line. Its corners depend on its direction, which a dot hardly has.
+            numbers.extend(out.chunks(6).flat_map(|q| [0, 1].map(|i| (q[0].at[i] + q[2].at[i]) * 0.5)));
+            numbers.extend(out.iter().flat_map(|v| v.color));
+            numbers
+        };
+        // The attractor is chaos: the smallest difference leads elsewhere, but to the same shape.
+        for scene in all().filter(|&s| s != Scene::Attractor) {
+            for (a, b) in numbers(scene, 0.0, 0.0).iter().zip(numbers(scene, TURNS, TINTS)) {
+                assert!((a - b).abs() < 0.02, "{} jumps from {a} to {b}", scene.name());
             }
         }
     }
@@ -977,7 +1048,7 @@ mod tests {
         let mut stage = Stage::new(Scene::Spirograph, 9);
         let (audio, mut used) = (Analysis::new(), std::collections::HashSet::new());
         for _ in 0..60 * 120 {
-            stage.state.advance(&audio, 1.0 / 60.0);
+            stage.state.advance(&audio, 1.0 / 60.0, 1.0 / 60.0);
             assert_ne!(stage.state.gears[0], stage.state.gears[1]);
             used.insert(stage.state.gears[1]);
         }

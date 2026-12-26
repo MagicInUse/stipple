@@ -84,7 +84,8 @@ system that is often `libxkbcommon-x11` (`libxkbcommon-x11-0` on Ubuntu and Debi
 ## Flashing lights
 
 Some scenes, among them Tunnel, Whirlpool and Waveform, can flash quickly with the music. That can trigger
-seizures in people with photosensitive epilepsy. Stipple says so when you first open it.
+seizures in people with photosensitive epilepsy. Stipple says so when you first open it. More
+**Speed** or **Force** under **Customize** makes scenes flash more, and others start to as well.
 
 ## Controls
 
@@ -94,11 +95,39 @@ seizures in people with photosensitive epilepsy. Stipple says so when you first 
 | Go full screen | Double-click, F11, F or Enter (Esc leaves) |
 | Change scene | Left or right arrow |
 | Jump to a random scene | Space |
+| Change speed, colors and more | C |
 | Move the window | Drag the picture |
 
 The menu can also change scenes on a timer, hide the title bar, keep Stipple on top, start it when
 you log in, limit the frame rate, pick which graphics card draws and choose how it updates. **About Stipple**
 shows the version and helps you report a problem.
+
+## Make it yours
+
+<div align="center">
+<img src="docs/customize.jpg" alt="The Customize panel, with a color wheel, next to the Spirograph scene">
+</div>
+
+Right-click and choose **Customize…**, or press C. The picture changes while you do, for all scenes at
+once. If nothing is playing, Stipple shows a silent preview while the panel is open.
+
+**Motion**
+
+- **Speed** goes from slow motion to fast forward.
+- **Distance** is how far shapes and trails travel before they fade.
+- **Force** is how hard the music pushes.
+
+**Colors**
+
+- **Original** leaves every scene its own colors.
+- **One color** uses shades of a color you pick on the wheel or type as a code such as `#ff8800`.
+- **Color wheel** adds colors that go with the one you pick: neighbors, opposites, a triangle, a square and more.
+- **Rainbow** uses all of them.
+- **Palettes** has 15 ready-made ones. Make your own from any of them, with five colors to move around the wheel.
+
+**Hue** turns the original colors or a palette around the wheel, **Vividness** goes down to black and white,
+and **Color speed** sets how fast colors change by themselves. **Reset** brings back the original look and
+keeps the palettes you made.
 
 ## Choose what it listens to
 

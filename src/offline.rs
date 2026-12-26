@@ -1,5 +1,6 @@
 //! `stipple --render <scene|all> <seconds> <width> <height>` writes raw RGBA frames of the demo
-//! track to stdout at 60 fps, for checking scenes and making preview clips without a window.
+//! track to stdout at 60 fps, for checking scenes and making preview clips without a window. The path
+//! of a settings.json after that gives them its motion and colours.
 
 use std::io::Write;
 
@@ -7,9 +8,14 @@ use crate::analysis::{Analysis, HISTORY};
 use crate::audio::{DEMO_RATE, DemoTrack};
 use crate::gpu::{Gpu, Renderer, backends, instance};
 use crate::scenes::{Stage, all};
+use crate::settings::Settings;
 
 pub fn run(args: &[String]) -> Result<(), String> {
-    let usage = "usage: stipple --render <scene|all> <seconds> <width> <height>";
+    let usage = "usage: stipple --render <scene|all> <seconds> <width> <height> [settings.json]";
+    let (args, settings) = match args {
+        [args @ .., path] if args.len() == 4 => (args, Settings::read(&std::fs::read_to_string(path).map_err(|e| e.to_string())?)),
+        _ => (args, Settings::default()),
+    };
     let [name, seconds, width, height] = args else { return Err(usage.into()) };
     let number = |s: &String| s.parse::<u32>().map_err(|_| usage.to_string());
     let (seconds, width, height) = (number(seconds)?, number(width)?, number(height)?);
@@ -45,6 +51,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let mut track = DemoTrack::new();
     let mut samples = vec![[0.0; 2]; HISTORY];
     let mut audio = Analysis::new();
+    (audio.force, audio.speed) = (settings.motion.force, settings.motion.speed);
     let dt = 1.0 / 60.0;
     let mut out = std::io::stdout().lock();
     for scene in scenes {
@@ -52,7 +59,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         for _ in 0..seconds * 60 {
             track.fill(&mut samples, (DEMO_RATE * dt) as usize);
             audio.update(&samples, DEMO_RATE, dt);
-            let (frame, strokes) = stage.frame(&audio, [width as f32, height as f32], dt, 1.0);
+            let (frame, strokes) = stage.frame(&audio, [width as f32, height as f32], dt, 1.0, &settings.motion, &settings.colors);
             let mut encoder = renderer.start(&gpu);
             renderer.draw(&gpu, &mut encoder, &view, &frame, strokes, &audio, 1080);
             encoder.copy_texture_to_buffer(

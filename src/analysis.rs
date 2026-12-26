@@ -47,16 +47,22 @@ pub struct Analysis {
     peak_speed: Vec<f32>,
     peak_hold: Vec<f32>,
 
+    /// The spectrum as it sounds, for finding beats. The one below falls at the chosen speed.
+    heard: Vec<f32>,
+
+    /// How hard the music pushes and how fast things move, see `Motion`. They are 1 by default.
+    pub force: f32,
+    pub speed: f32,
     pub spectrum: Vec<f32>,
     pub peaks: Vec<f32>,
     pub wave: [Vec<f32>; 2],
-    /// Around 1.0 when a band is at its recent average, higher when it jumps out.
+    /// Around the force when a band is at its recent average, higher when it jumps out.
     pub bass: f32,
     pub mid: f32,
     pub treble: f32,
     /// Overall loudness after gain, 0..1.
     pub volume: f32,
-    /// Jumps to 1 on a beat and decays.
+    /// Jumps to the force on a beat and decays.
     pub beat: f32,
     /// True only on the frame a beat is found.
     pub on_beat: bool,
@@ -83,6 +89,9 @@ impl Analysis {
             since_beat: 1.0,
             peak_speed: vec![0.0; N],
             peak_hold: vec![0.0; N],
+            heard: vec![0.0; N],
+            force: 1.0,
+            speed: 1.0,
             spectrum: vec![0.0; N],
             peaks: vec![0.0; N],
             wave: [vec![0.0; N], vec![0.0; N]],
@@ -142,7 +151,7 @@ impl Analysis {
         for (channel, wave) in self.wave.iter_mut().enumerate() {
             for (i, out) in wave.iter_mut().enumerate() {
                 let at = start + i * STEP;
-                let v = (samples[at][channel] + samples[at + 1][channel]) * 0.5 * gain;
+                let v = (samples[at][channel] + samples[at + 1][channel]) * 0.5 * gain * self.force;
                 *out = v / (1.0 + v.abs() * 0.6);
             }
         }
@@ -168,6 +177,7 @@ impl Analysis {
         }
         // The same as `approach`, with its two speeds worked out once for all points.
         let (rise, fall) = (1.0 - (-dt / 0.018).exp(), 1.0 - (-dt / 0.13).exp());
+        let slow_fall = 1.0 - (-dt * self.speed / 0.13).exp();
         for (i, band) in self.bands.iter().enumerate() {
             let long = strongest(&self.long_mag, band.from, band.to, rate / HISTORY as f32);
             let short = strongest(&self.short_mag, band.from, band.to, rate / SHORT as f32);
@@ -176,7 +186,8 @@ impl Analysis {
             let db = 20.0 * (magnitude * gain + 1e-7).log10() + band.tilt;
             let target = ((db + 46.0) / 42.0).clamp(0.0, 1.0);
             let target = target * target * (3.0 - 2.0 * target);
-            self.spectrum[i] += (target - self.spectrum[i]) * if target > self.spectrum[i] { rise } else { fall };
+            self.heard[i] += (target - self.heard[i]) * if target > self.heard[i] { rise } else { fall };
+            self.spectrum[i] += (target - self.spectrum[i]) * if target > self.spectrum[i] { rise } else { slow_fall };
 
             let value = self.spectrum[i];
             if value >= self.peaks[i] {
@@ -184,10 +195,10 @@ impl Analysis {
                 self.peak_speed[i] = 0.0;
                 self.peak_hold[i] = 0.35;
             } else if self.peak_hold[i] > 0.0 {
-                self.peak_hold[i] -= dt;
+                self.peak_hold[i] -= dt * self.speed;
             } else {
-                self.peak_speed[i] += 1.6 * dt;
-                self.peaks[i] = (self.peaks[i] - self.peak_speed[i] * dt).max(value);
+                self.peak_speed[i] += 1.6 * dt * self.speed;
+                self.peaks[i] = (self.peaks[i] - self.peak_speed[i] * dt * self.speed).max(value);
             }
         }
     }
@@ -195,7 +206,7 @@ impl Analysis {
     fn update_beat(&mut self, dt: f32, silent: bool) {
         let mean = |r: std::ops::Range<usize>| {
             let n = r.len() as f32;
-            self.spectrum[r].iter().map(|v| v * v).sum::<f32>() / n
+            self.heard[r].iter().map(|v| v * v).sum::<f32>() / n
         };
         let now = [mean(0..110), mean(150..330), mean(350..N)];
         let mut relative = [0.0; 3];
@@ -205,16 +216,16 @@ impl Analysis {
         }
         let before = self.bass_fast;
         self.bass_fast = approach(self.bass_fast, relative[0], dt, 0.01, 0.12);
-        self.bass = approach(self.bass, relative[0], dt, 0.02, 0.15);
-        self.mid = approach(self.mid, relative[1], dt, 0.03, 0.15);
-        self.treble = approach(self.treble, relative[2], dt, 0.02, 0.12);
+        self.bass = approach(self.bass, relative[0] * self.force, dt, 0.02, 0.15);
+        self.mid = approach(self.mid, relative[1] * self.force, dt, 0.03, 0.15);
+        self.treble = approach(self.treble, relative[2] * self.force, dt, 0.02, 0.12);
 
         self.since_beat += dt;
         let rise = (self.bass_fast - before) / dt.max(1e-3);
         self.on_beat = !silent && self.since_beat > 0.24 && self.bass_fast > 1.12 && rise > 3.5;
         if self.on_beat {
             self.since_beat = 0.0;
-            self.beat = 1.0;
+            self.beat = self.force;
         } else {
             self.beat *= (-dt / 0.16).exp();
         }
@@ -227,6 +238,18 @@ impl Analysis {
         let next = (i + 1).min(N - 1);
         self.spectrum[i] + (self.spectrum[next] - self.spectrum[i]) * x.fract()
     }
+
+    /// The same, for how bright something is, and then for how far it is pushed.
+    pub fn push(&self, at: f32) -> (f32, f32) {
+        let level = self.band(at);
+        (level, reach(level, self.force))
+    }
+}
+
+/// How far a level of 0..1 reaches with some force. It never gets past 1, so that things that are
+/// pushed harder still fit in the picture.
+pub fn reach(level: f32, force: f32) -> f32 {
+    if force == 1.0 { level } else { 1.0 - (1.0 - level.clamp(0.0, 1.0)).powf(force) }
 }
 
 /// A Hann window: it fades a stretch of sound in and out, so that its ends don't show up as noise.

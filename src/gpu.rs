@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use bytemuck::{Pod, Zeroable};
 
-use crate::analysis::{Analysis, N};
+use crate::analysis::{Analysis, N, reach};
 use crate::scenes::{Look, Vertex};
 use crate::settings::Card;
 
@@ -387,6 +387,8 @@ impl Renderer {
         let mut rows = [0.0f32; N * SOUND_ROWS];
         rows[..N].copy_from_slice(&audio.spectrum);
         rows[N..].copy_from_slice(&audio.peaks);
+        // Bars and flames get as high as they are pushed.
+        rows.iter_mut().for_each(|level| *level = reach(*level, audio.force));
         let place = self.uploads.allocate(
             wgpu::BufferSize::new(SOUND_BYTES).unwrap(),
             wgpu::BufferSize::new(TEXTURE_DATA_ALIGNMENT).unwrap(),
