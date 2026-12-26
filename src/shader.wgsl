@@ -9,6 +9,7 @@ struct Look {
     fade: f32, blur: f32, rise: f32, fuel: f32,
     palette_mix: f32, palette_bands: f32, gain: f32, fold: f32,
     bars: f32, cycling: f32, vignette: f32, hole: f32,
+    across: f32, bar_mix: f32, bar_across: f32, pad: f32,
     palette: array<vec4f, 5>,
     bar_low: vec4f,
     bar_high: vec4f,
@@ -194,7 +195,13 @@ fn bars(uv: vec2f) -> vec4f {
 
     let body = side * step(0.0, height) * clamp((level - height) / px + 0.5, 0.0, 1.0);
     let lit = mix(0.82, 1.12, sin(clamp(along / wide, 0.0, 1.0) * 3.14159));
-    let tint = mix(k.bar_low.rgb, k.bar_high.rgb, clamp(height / full, 0.0, 1.0)) * lit;
+    let up = clamp(height / full, 0.0, 1.0);
+    var tint = mix(k.bar_low.rgb, k.bar_high.rgb, up);
+    if (k.bar_mix > 0.0) {
+        // The dark end of the palette is too dark to start from.
+        tint = mix(tint, palette(mix(mix(0.15, 0.8, up), at + f.cycle, k.bar_across)), k.bar_mix);
+    }
+    tint *= lit;
     let top = side * clamp((height - peak) / px + 0.5, 0.0, 1.0) * clamp((peak + cap - height) / px + 0.5, 0.0, 1.0);
 
     let cover = max(body * k.bar_low.a, top * k.bar_peak.a);
@@ -222,7 +229,7 @@ fn fs_present(in: Screen) -> @location(0) vec4f {
     // what would count for nothing.
     var color = 1.0 - exp(-c);
     if (k.palette_mix > 0.0) {
-        let at = v * k.palette_bands;
+        let at = v * k.palette_bands + in.uv.x * k.across;
         let ramp = palette(mix(min(at, 0.8), at + f.cycle, k.cycling)) * smoothstep(0.02, 0.30, v) * (0.55 + 0.6 * v);
         color = mix(color, ramp, k.palette_mix);
     }

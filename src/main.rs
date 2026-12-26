@@ -4,6 +4,7 @@ mod analysis;
 mod app;
 mod apps;
 mod audio;
+mod customize;
 #[cfg(not(target_os = "linux"))]
 mod devices;
 mod gpu;
@@ -16,6 +17,7 @@ mod platform;
 mod pulse;
 mod scenes;
 mod settings;
+mod style;
 mod update;
 
 use std::io::Write;

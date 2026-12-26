@@ -13,6 +13,7 @@ use winit::window::{CursorIcon, Fullscreen, ResizeDirection, Window, WindowId, W
 
 use crate::analysis::{Analysis, HISTORY, approach};
 use crate::audio::{self, Available, DEMO_RATE, DemoTrack, Source};
+use crate::customize::Panel;
 use crate::gpu::{self, Gpu, Renderer};
 use crate::platform;
 use crate::scenes::{GROUPS, Scene, Stage};
@@ -38,6 +39,8 @@ const LOOKING_SHOWS_FOR: Duration = Duration::from_secs(120);
 const NOTICE_SHOWS_FOR: Duration = Duration::from_secs(60);
 /// The second click of a double click on a notice must not answer the next one, or go full screen.
 const NOTICE_PAUSE: Duration = Duration::from_secs(1);
+/// Without music for this long, the panel for changing scenes gets something to show.
+const PREVIEW_AFTER: f32 = 1.5;
 const EDGE: f64 = 7.0;
 /// Restarting for a new version waits until nothing has played, and nobody has touched Stipple, for
 /// this long, so that hardly anyone notices.
@@ -119,6 +122,12 @@ struct Screen {
     pointer: PhysicalPosition<f64>,
     cursor_shown: bool,
     menu_open: bool,
+    panel: Panel,
+    /// Plays, without a sound, while the panel is open and nothing else does.
+    preview: Option<(DemoTrack, Vec<[f32; 2]>)>,
+    quiet_for: f32,
+    /// Settings changed since they were saved, which waits while something is dragged.
+    unsaved: bool,
     name_until: Instant,
     /// 1 while awake, falls to 0 when it goes dark in silence.
     lit: f32,
@@ -168,6 +177,7 @@ enum Notice {
 enum Action {
     Go(Scene),
     Fullscreen,
+    Customize,
     LookForUpdates,
     Restart,
     Quit,
@@ -433,6 +443,10 @@ impl Screen {
             pointer: PhysicalPosition::default(),
             cursor_shown: true,
             menu_open: false,
+            panel: Panel::default(),
+            preview: None,
+            quiet_for: 0.0,
+            unsaved: false,
             name_until: greet_until(NAME_SHOWS_FOR),
             lit: if unasked { 0.0 } else { 1.0 },
             heard_anything: false,
@@ -522,6 +536,8 @@ impl Screen {
                     Key::Named(NamedKey::F11 | NamedKey::Enter) | Key::Character("f" | "F") if !event.repeat => {
                         self.toggle_fullscreen();
                     }
+                    Key::Character("c" | "C") if !event.repeat => self.panel.open = !self.panel.open,
+                    Key::Named(NamedKey::Escape) if self.panel.open => self.panel.open = false,
                     Key::Named(NamedKey::Escape) if self.settings.fullscreen => self.toggle_fullscreen(),
                     _ => {}
                 }
@@ -611,6 +627,16 @@ impl Screen {
                 DEMO_RATE
             }
         };
+        let quiet = self.samples.iter().flatten().all(|v| v.abs() < 0.001);
+        self.quiet_for = if quiet { self.quiet_for + dt } else { 0.0 };
+        (self.audio.force, self.audio.speed) = (self.settings.motion.force, self.settings.motion.speed);
+        if self.panel.open && self.quiet_for > PREVIEW_AFTER {
+            let (track, samples) = self.preview.get_or_insert_with(|| (DemoTrack::new(), vec![[0.0; 2]; HISTORY]));
+            track.fill(samples, (DEMO_RATE * dt) as usize);
+            self.audio.update(samples, DEMO_RATE, dt);
+            return;
+        }
+        self.preview = None;
         self.audio.update(&self.samples, rate, dt);
         self.heard_anything |= self.audio.silent_for == 0.0;
     }
@@ -716,10 +742,10 @@ impl Screen {
         }
 
         let pointer_active = now - self.last_pointer < CURSOR_HIDES_AFTER;
-        if !pointer_active && !self.menu_open {
+        if !pointer_active && !self.menu_open && !self.panel.open {
             self.show_cursor(false);
         }
-        let needs_ui = pointer_active || self.menu_open || now < self.name_until || now < self.message_until || self.notice(now).is_some() || self.hint().is_some();
+        let needs_ui = pointer_active || self.menu_open || self.panel.open || now < self.name_until || now < self.message_until || self.notice(now).is_some() || self.hint().is_some();
         let dark = self.lit < 0.004;
         if !self.settings.pause_when_covered || self.minimized {
             self.covered = false;
@@ -744,7 +770,10 @@ impl Screen {
         }
 
         let shuffle = self.settings.shuffle_seconds as u64;
-        if shuffle > 0 && !dark {
+        if self.panel.open {
+            // Not while someone is working on what this scene looks like.
+            self.last_shuffle = now;
+        } else if shuffle > 0 && !dark {
             let waited = (now - self.last_shuffle).as_secs();
             if waited > shuffle + 5 || (waited >= shuffle && self.audio.on_beat) {
                 let scene = self.stage.random_other();
@@ -785,6 +814,7 @@ impl Screen {
         self.settings.updates() == Updates::Full
             && matches!(self.news, Some(News::Installed(_)))
             && !self.menu_open
+            && !self.panel.open
             && is_quiet_moment(self.audio.silent_for, now - self.last_used, now - self.news_since)
             // From there the new window would come up in front of the user.
             && !self.minimized
@@ -835,7 +865,7 @@ impl Screen {
             self.heard_anything = false;
         }
         let looked_at = now < self.hint_until || now - self.last_pointer < CURSOR_HIDES_AFTER;
-        if status.text.is_empty() || !looked_at {
+        if status.text.is_empty() || !looked_at || self.preview.is_some() {
             return None;
         }
         if status.listening && self.heard_anything {
@@ -888,7 +918,7 @@ impl Screen {
         let mut encoder = graphics.renderer.start(&graphics.gpu);
         let size = [self.config.width as f32, self.config.height as f32];
         let brightness = self.settings.brightness * self.lit;
-        let (frame, strokes) = self.stage.frame(&self.audio, size, dt, brightness);
+        let (frame, strokes) = self.stage.frame(&self.audio, size, dt, brightness, &self.settings.motion, &self.settings.colors);
         graphics.renderer.draw(&graphics.gpu, &mut encoder, &view, &frame, strokes, &self.audio, lines);
 
         // Input still has to reach egui while nothing of it is on screen.
@@ -914,6 +944,7 @@ impl Screen {
             match action {
                 Action::Go(scene) => self.go_to(scene),
                 Action::Fullscreen => self.toggle_fullscreen(),
+                Action::Customize => self.panel.open = true,
                 Action::LookForUpdates => {
                     if let Some(updater) = &self.updater {
                         updater.look();
@@ -952,7 +983,7 @@ impl Screen {
         let mut menu_open = false;
         let (settings, starts_with_system, scene) =
             (&mut self.settings, &mut self.starts_with_system, self.stage.scene);
-        let (message, choice) = (&self.message, &mut self.choice);
+        let (message, choice, panel, preview) = (&self.message, &mut self.choice, &mut self.panel, self.preview.is_some());
 
         let output = context.run_ui(input, |ui| {
             let area = ui.max_rect();
@@ -971,6 +1002,9 @@ impl Screen {
                 })
                 .is_some();
 
+            if panel.open {
+                panel.show(ui, settings, scene == Scene::Equalizer, preview);
+            }
             match notice {
                 Some(Notice::Flashing) => flashing(ui, &mut settings.knows_flashing),
                 Some(Notice::Updates) => question(ui, choice, &mut settings.updates),
@@ -1006,10 +1040,16 @@ impl Screen {
         }
         if self.settings != before {
             self.apply(&before);
+            self.unsaved = true;
             // Another card means starting everything that draws afresh, which a restart does best.
             if self.settings.card_on_trial != before.card_on_trial && self.settings.card_on_trial.is_some() {
                 actions.push(Action::Restart);
             }
+        }
+        // A slider changes something every frame, which is too often to write a file.
+        if self.unsaved && !context.input(|i| i.pointer.any_down()) {
+            self.settings.save();
+            self.unsaved = false;
         }
         if drag {
             let _ = self.window.drag_window();
@@ -1081,7 +1121,6 @@ impl Screen {
         if self.settings.shuffle_seconds != before.shuffle_seconds {
             self.last_shuffle = Instant::now();
         }
-        self.settings.save();
     }
 }
 
@@ -1262,6 +1301,10 @@ fn menu(
             ui.selectable_value(&mut settings.shuffle_seconds, seconds, label);
         }
     });
+    if ui.button("Customize…").on_hover_text("Speed, colors and more (C)").clicked() {
+        actions.push(Action::Customize);
+        ui.close();
+    }
     ui.separator();
     if ui.button("Full screen").on_hover_text("F11 or double-click").clicked() {
         actions.push(Action::Fullscreen);

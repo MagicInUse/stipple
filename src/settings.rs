@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::audio::Source;
 use crate::scenes::Scene;
+use crate::style::{self, Colors, Motion};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub enum Quality {
@@ -104,6 +105,8 @@ pub struct Settings {
     /// the card that worked stays.
     pub card_on_trial: Option<(Card, bool)>,
     pub brightness: f32,
+    pub motion: Motion,
+    pub colors: Colors,
     pub fade_when_quiet: bool,
     /// Stop drawing while other windows hide all of the picture.
     pub pause_when_covered: bool,
@@ -130,6 +133,8 @@ impl Default for Settings {
             card: Card::Auto,
             card_on_trial: None,
             brightness: 1.0,
+            motion: Motion::default(),
+            colors: Colors::default(),
             fade_when_quiet: true,
             pause_when_covered: true,
             keep_awake: false,
@@ -149,6 +154,12 @@ impl Default for Settings {
 fn known_scene<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Scene, D::Error> {
     let value = serde_json::Value::deserialize(from)?;
     Ok(serde_json::from_value(value).unwrap_or(Settings::default().scene))
+}
+
+/// The same for any choice that a later version may know more of.
+pub fn lenient<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned + Default>(from: D) -> Result<T, D::Error> {
+    let value = serde_json::Value::deserialize(from)?;
+    Ok(serde_json::from_value(value).unwrap_or_default())
 }
 
 /// The folder programs keep their settings in.
@@ -172,10 +183,15 @@ impl Settings {
     pub fn load() -> Self {
         let Some(path) = folder().map(|f| f.join("settings.json")) else { return Self::default() };
         let Ok(text) = std::fs::read_to_string(&path) else { return Self::default() };
-        let mut settings: Settings = serde_json::from_str(&text).unwrap_or_else(|e| {
+        Self::read(&text)
+    }
+
+    pub fn read(text: &str) -> Self {
+        let mut settings: Settings = serde_json::from_str(text).unwrap_or_else(|e| {
             log::warn!("ignoring settings.json: {e}");
             Self::default()
         });
+        style::tidy(&mut settings.motion, &mut settings.colors);
         settings.size = settings.size.map(|s| s.clamp(160, 16_384));
         settings.brightness = settings.brightness.clamp(0.1, 1.0);
         settings
@@ -205,6 +221,17 @@ mod tests {
     fn an_unknown_scene_keeps_the_other_settings() {
         let s: Settings = serde_json::from_str(r#"{"scene":"Gone","brightness":0.5}"#).unwrap();
         assert_eq!(s, Settings { brightness: 0.5, ..Settings::default() });
+    }
+
+    #[test]
+    fn strange_colors_keep_the_other_settings() {
+        let s = Settings::read(
+            r#"{"motion":{"speed":99,"force":0},
+                "colors":{"paint":"Plaid","harmony":7,"pick":{"Borrowed":1},"turn":9,"own":[{"name":"Mine"}]},"brightness":0.5}"#,
+        );
+        assert_eq!((s.motion.speed, s.motion.distance, s.motion.force), (4.0, 1.0, 0.25));
+        assert_eq!((s.colors.paint, s.colors.harmony, s.colors.turn), (Default::default(), Default::default(), 0.5));
+        assert_eq!((s.colors.own[0].name.as_str(), s.colors.pick, s.brightness), ("Mine", Default::default(), 0.5));
     }
 
     #[test]
