@@ -57,7 +57,7 @@ built-in test track. The one at the top is Loops, and there are 19 scenes in all
 
 1. [Download the zip](https://github.com/MagicInUse/stipple/releases/latest/download/Stipple-windows.zip) and unzip it anywhere.
 2. Run `Stipple.exe` and play some music.
-3. Right-click the picture for scenes and settings.
+3. Pick scenes and settings in the menu bar, or right-click the picture.
 
 It needs 64-bit Windows 10 or 11.
 
@@ -69,7 +69,7 @@ this source code by [GitHub Actions](.github/workflows/build.yml).
 
 1. [Download the archive](https://github.com/MagicInUse/stipple/releases/latest/download/Stipple-linux-x86_64.tar.gz) and unpack it anywhere.
 2. Run `./stipple` in the unpacked folder and play some music.
-3. Right-click the picture for scenes and settings.
+3. Pick scenes and settings in the menu bar, or right-click the picture.
 
 Run `./install.sh` if you want Stipple in your app menu. It only adds files to your home folder, and
 `./install.sh --remove` takes them out again.
@@ -91,16 +91,28 @@ seizures in people with photosensitive epilepsy. Stipple says so when you first 
 
 | To do this | Do this |
 | --- | --- |
-| Open the menu | Right-click |
+| Change any setting | Menu bar, or right-click the picture |
+| Go to the menu bar | Alt, or Alt and the first letter of a menu |
 | Go full screen | Double-click, F11, F or Enter (Esc leaves) |
 | Change scene | Left or right arrow |
 | Jump to a random scene | Space |
 | Change speed, colors and more | C |
+| Get help | F1 |
 | Move the window | Drag the picture |
 
-The menu can also change scenes on a timer, hide the title bar, keep Stipple on top, start it when
-you log in, limit the frame rate, pick which graphics card draws and choose how it updates. **About Stipple**
-shows the version and helps you report a problem.
+<div align="center">
+<img src="docs/menu-bar.jpg" alt="Stipple's menu bar with File, Listen, Scene, View and Help, and the open Scene menu">
+</div>
+
+- **File** starts Stipple when you log in and keeps the display awake.
+- **Listen** chooses [what it listens to](#choose-what-it-listens-to).
+- **Scene** has all scenes, and can change them on a timer.
+- **View** has **Customize…**, full screen, the title bar, always on top, the frame rate, the graphics card and brightness.
+- **Help** explains all of this without internet, and has updates and **About Stipple**, which shows the version.
+
+The menu bar fades to black together with the picture. In full screen, without a title bar and in very low
+windows it only shows while you move the mouse. To hide it, turn off **View > Menu bar**. Alt or a right-click
+still gets you to the menus.
 
 ## Make it yours
 
@@ -108,7 +120,7 @@ shows the version and helps you report a problem.
 <img src="docs/customize.jpg" alt="The Customize panel, with a color wheel, next to the Spirograph scene">
 </div>
 
-Right-click and choose **Customize…**, or press C. The picture changes while you do, for all scenes at
+Choose **View > Customize…**, or press C. The picture changes while you do, for all scenes at
 once. If nothing is playing, Stipple shows a silent preview while the panel is open.
 
 **Motion**
@@ -131,7 +143,7 @@ keeps the palettes you made.
 
 ## Choose what it listens to
 
-Right-click and open **Listen to**:
+Open **Listen** in the menu bar:
 
 - **Everything you hear** is the default.
 - **Everything you hear & say** adds your default microphone, so the picture also moves when you talk. It
@@ -154,13 +166,13 @@ The first time it opens, Stipple asks how it should update. Until you choose, it
   installs it in the background and restarts by itself, in the same place, once nothing has played for a
   minute. If it's never quiet, it restarts after a day.
 - **Semi auto:** the same, but Stipple doesn't restart by itself. You get the new version the next time it
-  starts, or right away with **Restart as Stipple …** in the right-click menu.
-- **Manual:** Stipple only looks when you pick **Updates > Check for updates** in the menu.
+  starts, or right away with **Restart as Stipple …** in the **Help** menu.
+- **Manual:** Stipple only looks when you pick **Help > Updates > Check for updates**.
 - **No internet:** Stipple never goes online.
 
-You can change your choice under **Updates** in the menu. When Stipple looks for a new version, GitHub sees
+You can change your choice under **Help > Updates**. When Stipple looks for a new version, GitHub sees
 your internet address, as with any download. If Stipple can't replace itself, for example because it's in a
-folder that only an administrator can change, the menu links to the download instead. Versions before 0.5.0
+folder that only an administrator can change, the **Help** menu links to the download instead. Versions before 0.5.0
 don't update themselves, so download the current one once.
 
 Every update is signed when it is built, and Stipple ignores anything without the right signature.
@@ -168,12 +180,12 @@ Every update is signed when it is built, and Stipple ignores anything without th
 ## Made to stay on
 
 - On a PC with two graphics cards it uses the power-saving one, unless you pick **High performance** under
-  **Graphics card** in the menu.
+  **View > Graphics card**.
 - In a small window, Task Manager shows about 50 MB of memory and 15% of one CPU core on a PC with Intel
   Iris Xe graphics.
 - It fades to black and stops drawing after a few seconds of silence, and wakes up with the music.
 - It pauses while other windows cover it. If you capture Stipple in OBS from behind other windows,
-  turn off **Pause when covered** in the menu. On Wayland it only notices other XWayland windows.
+  turn off **View > Pause when covered**. On Wayland it only notices other XWayland windows.
 
 ## If something goes wrong
 
@@ -182,7 +194,7 @@ on virtual screens and in WSL, so reports from other hardware are welcome.
 
 Settings and a log are in `%APPDATA%\Stipple` on Windows and `~/.config/stipple` on Linux. If the picture is broken or the app closes at
 startup, update your graphics driver first. On a PC with two graphics cards, try the other one under
-**Graphics card** in the menu.
+**View > Graphics card**.
 
 You can also set the environment variable `STIPPLE_BACKEND` to `gl` (Linux) or `vulkan` to force another way of
 drawing. On Windows, Stipple already uses DirectX 12, and `vulkan` can make it close at startup if you have an
@@ -191,13 +203,13 @@ Intel driver from 2022 or earlier. Remove the variable again if it doesn't help.
 If none of this helps, [open an issue](https://github.com/MagicInUse/stipple/issues) and
 attach `stipple.log`. If you have started Stipple again since the problem, attach `stipple.previous.log` too, which
 is the log of the run before. They describe your graphics card and what went wrong, and leave out the names of
-your apps and audio devices. **About Stipple** in the menu opens their folder.
+your apps and audio devices. **Help > If something goes wrong** has a button that opens their folder.
 
 If the graphics driver restarts or is updated, the picture stands still for a moment and then carries on.
 
 ## Remove it
 
-On Windows, turn off **Start with Windows** in the menu if you use it, quit Stipple and delete its folder. Your
+On Windows, turn off **File > Start with Windows** if you use it, quit Stipple and delete its folder. Your
 settings and the logs are in `%APPDATA%\Stipple`, which you can delete as well.
 
 On Linux, run `./install.sh --remove` if you used the installer, or delete the unpacked folder. Your settings and

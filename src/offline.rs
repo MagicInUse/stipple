@@ -61,7 +61,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
             audio.update(&samples, DEMO_RATE, dt);
             let (frame, strokes) = stage.frame(&audio, [width as f32, height as f32], dt, 1.0, &settings.motion, &settings.colors);
             let mut encoder = renderer.start(&gpu);
-            renderer.draw(&gpu, &mut encoder, &view, &frame, strokes, &audio, 1080);
+            renderer.draw(&gpu, &mut encoder, &view, 0, &frame, strokes, &audio, 1080);
             encoder.copy_texture_to_buffer(
                 target.as_image_copy(),
                 wgpu::TexelCopyBufferInfo {

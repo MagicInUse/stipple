@@ -8,8 +8,10 @@ mod customize;
 #[cfg(not(target_os = "linux"))]
 mod devices;
 mod gpu;
+mod help;
 #[cfg(target_os = "linux")]
 mod linux;
+mod menu;
 mod mix;
 mod offline;
 mod platform;
