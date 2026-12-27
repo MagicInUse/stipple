@@ -323,6 +323,6 @@ mod tests {
 
     #[test]
     fn the_icon_is_there() {
-        assert_eq!(icon_image().size(), [128, 128]);
+        assert_eq!(icon_image().resolution(), [128, 128]);
     }
 }
