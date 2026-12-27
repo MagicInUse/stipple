@@ -202,7 +202,7 @@ impl Help {
 
 /// `drawn_with` names the graphics card.
 pub fn about(ui: &mut Ui, open: &mut bool, icon: &mut Option<egui::TextureHandle>, drawn_with: &str) {
-    let icon = icon.get_or_insert_with(|| ui.ctx().load_texture("icon", icon_image(), egui::TextureOptions::LINEAR)).clone();
+    let icon = icon.get_or_insert_with(|| ui.ctx().load_texture("icon", icon_image(1), egui::TextureOptions::LINEAR)).clone();
     let room = ui.max_rect().shrink(10.0);
     window(ui, "About Stipple", open, |ui| {
         ui.set_width((room.width() - 30.0).clamp(100.0, 330.0));
@@ -293,14 +293,16 @@ fn emphasized(ui: &Ui, text: &str) -> egui::text::LayoutJob {
     job
 }
 
-/// At half its size, which is about what the window shows and saves smoothing it on the GPU.
-fn icon_image() -> egui::ColorImage {
+/// Made smaller by half so many times. Drawn at a fraction of its size it would look jagged.
+pub fn icon_image(halvings: u32) -> egui::ColorImage {
     let Some((pixels, width, height)) = platform::icon_pixels() else { return egui::ColorImage::filled([1, 1], Color32::TRANSPARENT) };
-    let (width, height) = (width as usize, height as usize);
-    let at = |x: usize, y: usize| {
-        let i = (y * width + x) * 4;
-        Color32::from_rgba_unmultiplied(pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]).to_array().map(u32::from)
-    };
+    let whole = egui::ColorImage::from_rgba_unmultiplied([width as usize, height as usize], &pixels);
+    (0..halvings).fold(whole, |image, _| half(&image))
+}
+
+fn half(image: &egui::ColorImage) -> egui::ColorImage {
+    let [width, height] = image.resolution();
+    let at = |x: usize, y: usize| image.pixels()[y * width + x].to_array().map(u32::from);
     let half = (0..height / 2).flat_map(|y| (0..width / 2).map(move |x| (x * 2, y * 2))).map(|(x, y)| {
         let four = [at(x, y), at(x + 1, y), at(x, y + 1), at(x + 1, y + 1)];
         let [r, g, b, a] = std::array::from_fn(|c| (four.iter().map(|p| p[c]).sum::<u32>() / 4) as u8);
@@ -323,6 +325,7 @@ mod tests {
 
     #[test]
     fn the_icon_is_there() {
-        assert_eq!(icon_image().resolution(), [128, 128]);
+        assert_eq!(icon_image(1).resolution(), [128, 128]);
+        assert_eq!(icon_image(3).resolution(), [32, 32]);
     }
 }

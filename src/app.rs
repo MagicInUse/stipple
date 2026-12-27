@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use egui::{Align2, Color32, FontId, Sense, ViewportId};
 use winit::application::ApplicationHandler;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
-use winit::event::{ElementState, WindowEvent};
+use winit::event::{ElementState, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, NamedKey};
 use winit::window::{CursorIcon, Fullscreen, ResizeDirection, Window, WindowId, WindowLevel};
@@ -127,6 +127,7 @@ struct Screen {
     help: Help,
     about_open: bool,
     icon: Option<egui::TextureHandle>,
+    small_icon: Option<egui::TextureHandle>,
     /// Plays, without a sound, while the panel is open and nothing else does.
     preview: Option<(DemoTrack, Vec<[f32; 2]>)>,
     quiet_for: f32,
@@ -363,6 +364,23 @@ fn start_interface(window: &Window, gpu: &Gpu) -> egui_winit::State {
     )
 }
 
+/// Whether the system draws the title bar.
+fn decorated(settings: &Settings) -> bool {
+    settings.title_bar && !(menu::ONE_ROW && settings.menu_bar)
+}
+
+/// A title bar of our own gets the shadow and round corners that the system gives to windows with
+/// its title bar. Without any title bar the picture stays bare.
+fn frame_like_others(_window: &Window, _settings: &Settings) {
+    #[cfg(windows)]
+    {
+        use winit::platform::windows::{CornerPreference, WindowExtWindows};
+        let own = _settings.title_bar && !decorated(_settings);
+        _window.set_undecorated_shadow(own);
+        _window.set_corner_preference(if own { CornerPreference::Round } else { CornerPreference::Default });
+    }
+}
+
 /// A window as it was left, not shown yet. `focus` says whether it takes the keyboard when it is.
 fn make_window(events: &ActiveEventLoop, settings: &Settings, focus: bool) -> Result<Arc<Window>, String> {
     let mut attributes = Window::default_attributes()
@@ -370,7 +388,7 @@ fn make_window(events: &ActiveEventLoop, settings: &Settings, focus: bool) -> Re
         .with_window_icon(platform::window_icon())
         .with_inner_size(PhysicalSize::new(settings.size[0], settings.size[1]))
         .with_min_inner_size(PhysicalSize::new(160, 90))
-        .with_decorations(settings.title_bar)
+        .with_decorations(decorated(settings))
         .with_window_level(level(settings.always_on_top))
         .with_theme(Some(winit::window::Theme::Dark))
         .with_active(focus)
@@ -391,6 +409,7 @@ fn make_window(events: &ActiveEventLoop, settings: &Settings, focus: bool) -> Re
         attributes = attributes.with_position(PhysicalPosition::new(p[0], p[1]));
     }
     let window = Arc::new(events.create_window(attributes).map_err(|e| e.to_string())?);
+    frame_like_others(&window, settings);
     if settings.fullscreen {
         window.set_fullscreen(Some(Fullscreen::Borderless(None)));
     }
@@ -470,6 +489,7 @@ impl Screen {
             help: Help::default(),
             about_open: false,
             icon: None,
+            small_icon: None,
             preview: None,
             quiet_for: 0.0,
             unsaved: false,
@@ -505,6 +525,14 @@ impl Screen {
 
     /// Returns true when the program should end.
     fn on_event(&mut self, event: WindowEvent) -> bool {
+        // Egui must not see this one: a button at the edge would take it for a click.
+        if matches!(event, WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. })
+            && let Some(edge) = self.edge_under_pointer()
+        {
+            self.touched();
+            let _ = self.window.drag_resize_window(edge);
+            return false;
+        }
         let taken = self.egui.on_window_event(&self.window, &event).consumed;
         // Typing and scrolling in the panel is use too.
         if taken && matches!(event, WindowEvent::KeyboardInput { .. } | WindowEvent::MouseWheel { .. }) {
@@ -547,16 +575,7 @@ impl Screen {
                     }
                 }
             }
-            WindowEvent::MouseInput { state: ElementState::Pressed, .. } => {
-                self.last_pointer = Instant::now();
-                self.last_used = self.last_pointer;
-                self.next_frame = self.last_pointer;
-                self.bar.other_input();
-                if let Some(edge) = self.edge_under_pointer() {
-                    let _ = self.window.drag_resize_window(edge);
-                    self.release_pointer();
-                }
-            }
+            WindowEvent::MouseInput { state: ElementState::Pressed, .. } => self.touched(),
             // Alt that was already down when the window got the keyboard is not meant for it.
             WindowEvent::KeyboardInput { event, is_synthetic, .. } if event.logical_key == Key::Named(NamedKey::Alt) => {
                 if !event.repeat && !is_synthetic {
@@ -577,6 +596,7 @@ impl Screen {
                 match event.logical_key.as_ref() {
                     Key::Named(NamedKey::ArrowRight) => self.go_to(self.stage.neighbour(1)),
                     Key::Named(NamedKey::ArrowLeft) => self.go_to(self.stage.neighbour(-1)),
+                    Key::Named(NamedKey::Space) if self.bar.alt_is_down() => self.window_menu(egui::pos2(0.0, self.bar_height())),
                     Key::Named(NamedKey::Space) if !event.repeat => {
                         let scene = self.stage.random_other();
                         self.go_to(scene);
@@ -597,6 +617,14 @@ impl Screen {
             _ => {}
         }
         false
+    }
+
+    /// A button of the mouse went down.
+    fn touched(&mut self) {
+        self.last_pointer = Instant::now();
+        self.last_used = self.last_pointer;
+        self.next_frame = self.last_pointer;
+        self.bar.other_input();
     }
 
     fn remember_window(&mut self) {
@@ -635,12 +663,28 @@ impl Screen {
     /// picture, and only while the pointer moves.
     fn bar_has_place(&self) -> bool {
         let height = self.config.height as f32 / self.egui.egui_ctx().pixels_per_point();
-        self.settings.menu_bar && self.settings.title_bar && !self.settings.fullscreen && height >= menu::ROOM
+        self.settings.menu_bar && self.settings.title_bar && !self.settings.fullscreen && (menu::ONE_ROW || height >= menu::ROOM)
     }
 
-    /// How many rows of the window that takes.
+    fn bar_is_title(&self) -> bool {
+        menu::ONE_ROW && self.bar_has_place()
+    }
+
+    /// In whole pixels, so that the picture begins right below it.
+    fn bar_height(&self) -> f32 {
+        let scale = self.egui.egui_ctx().pixels_per_point();
+        let height = if self.bar_is_title() { menu::TITLE_HEIGHT } else { menu::HEIGHT };
+        (height * scale).round() / scale
+    }
+
+    /// How many rows of the window that takes from the picture.
     fn bar_rows(&self) -> u32 {
-        if self.bar_has_place() { (menu::HEIGHT * self.egui.egui_ctx().pixels_per_point()).round() as u32 } else { 0 }
+        if self.bar_has_place() { (self.bar_height() * self.egui.egui_ctx().pixels_per_point()).round() as u32 } else { 0 }
+    }
+
+    fn window_menu(&self, at: egui::Pos2) {
+        let scale = self.egui.egui_ctx().pixels_per_point();
+        self.window.show_window_menu(PhysicalPosition::new((at.x * scale) as i32, (at.y * scale) as i32));
     }
 
     /// How visible the menu bar is, up to `BAR_STEPS`. It goes dark together with the picture.
@@ -664,13 +708,15 @@ impl Screen {
 
     /// Without a title bar the system gives no resize borders, so provide them.
     fn edge_under_pointer(&self) -> Option<ResizeDirection> {
-        if self.settings.title_bar || self.settings.fullscreen || self.menu_open {
+        if decorated(&self.settings) || self.settings.fullscreen || self.menu_open {
             return None;
         }
         let edge = EDGE * self.window.scale_factor();
         let (w, h) = (self.config.width as f64, self.config.height as f64);
         let PhysicalPosition { x, y } = self.pointer;
-        Some(match (x < edge, x > w - edge, y < edge, y > h - edge) {
+        // The buttons and menus at the top need the room.
+        let top = if self.bar_is_title() { edge * 0.6 } else { edge };
+        let found = match (x < edge, x > w - edge, y < top, y > h - edge) {
             (true, _, true, _) => ResizeDirection::NorthWest,
             (_, true, true, _) => ResizeDirection::NorthEast,
             (true, _, _, true) => ResizeDirection::SouthWest,
@@ -680,7 +726,13 @@ impl Screen {
             (_, _, true, _) => ResizeDirection::North,
             (_, _, _, true) => ResizeDirection::South,
             _ => return None,
-        })
+        };
+        (!self.window.is_maximized()).then_some(found)
+    }
+
+    fn drag(&mut self) {
+        let _ = self.window.drag_window();
+        self.release_pointer();
     }
 
     /// The system swallows the button release after a window drag, so tell egui about it.
@@ -754,7 +806,7 @@ impl Screen {
                 (self.graphics, self.config) = (Some(graphics), config);
                 self.menu_open = false;
                 self.bar.leave();
-                self.icon = None;
+                (self.icon, self.small_icon) = (None, None);
                 self.ui_visible = true;
                 self.graphics_since = now;
                 self.next_frame = now;
@@ -1055,6 +1107,10 @@ impl Screen {
                     self.restart = Some(Restart::Asked);
                     quit = true;
                 }
+                Action::Drag => self.drag(),
+                Action::Minimize => self.window.set_minimized(true),
+                Action::Maximize => self.window.set_maximized(!self.window.is_maximized()),
+                Action::WindowMenu(at) => self.window_menu(at),
                 Action::Quit => quit = true,
             }
         }
@@ -1118,7 +1174,11 @@ impl Screen {
         let mut drag = false;
         let mut menu_open = false;
         let bar_opacity = shows.bar as f32 / BAR_STEPS as f32;
-        let bar_height = if self.bar_has_place() { self.bar_rows() as f32 / context.pixels_per_point() } else { menu::HEIGHT };
+        let bar_height = self.bar_height();
+        let title = self.bar_is_title().then(|| menu::Title {
+            icon: self.small_icon.get_or_insert_with(|| context.load_texture("small icon", help::icon_image(3), egui::TextureOptions::LINEAR)).id(),
+            maximized: self.window.is_maximized(),
+        });
         let drawn_with = self.graphics.as_ref().map(|g| g.gpu.description()).unwrap_or_default();
         let nothing = Available::default();
         let (bar, help, about_open, icon) = (&mut self.bar, &mut self.help, &mut self.about_open, &mut self.icon);
@@ -1147,7 +1207,7 @@ impl Screen {
             menu_open = whole.context_menu(|ui| menu.right_click(ui)).is_some();
             let (above, mut area) = window.split_top_bottom_at_y(window.top() + bar_height);
             if bar_opacity > 0.0 {
-                menu_open |= bar.show(ui, above, bar_opacity, &mut menu);
+                menu_open |= bar.show(ui, above, bar_opacity, title, &mut menu);
             }
             actions = menu.actions;
             if !settings.menu_bar && bar_opacity == 0.0 {
@@ -1214,8 +1274,7 @@ impl Screen {
             self.unsaved = false;
         }
         if drag {
-            let _ = self.window.drag_window();
-            self.release_pointer();
+            self.drag();
         }
 
         if self.edge_under_pointer().is_none() {
@@ -1255,12 +1314,15 @@ impl Screen {
         if self.settings.always_on_top != before.always_on_top {
             self.window.set_window_level(level(self.settings.always_on_top));
         }
-        if self.settings.title_bar != before.title_bar {
-            self.window.set_decorations(self.settings.title_bar);
+        if (self.settings.title_bar, self.settings.menu_bar) != (before.title_bar, before.menu_bar) {
+            self.window.set_decorations(decorated(&self.settings));
+            frame_like_others(&self.window, &self.settings);
         }
         if before.menu_bar && !self.settings.menu_bar {
             self.message = "To get to the menus, press Alt or right-click the picture.".into();
             self.message_until = Instant::now() + NEWS_SHOWS_FOR;
+        } else if !before.menu_bar && self.settings.menu_bar {
+            self.message_until = Instant::now();
         }
         if self.settings.updates != before.updates
             && let Some(updater) = &self.updater

@@ -1,6 +1,6 @@
 //! The menu bar and the right-click menu. Both are made of the same entries.
 
-use egui::{Button, Color32, FocusDirection, Id, Key, Popup, Rect, Ui, UiBuilder, containers::menu};
+use egui::{Button, Color32, FocusDirection, Id, Key, Pos2, Popup, Rect, Sense, Stroke, StrokeKind, Ui, UiBuilder, containers::menu, pos2, vec2};
 
 use crate::audio::{Available, Source};
 use crate::help::Topic;
@@ -9,12 +9,21 @@ use crate::scenes::{GROUPS, Scene};
 use crate::settings::{Card, Quality, Settings, Updates};
 use crate::update::{self, News};
 
+/// Whether the menus are in the title bar, which Stipple then draws itself, with its buttons. On
+/// Linux the title bar belongs to the desktop, and each has its own buttons and habits.
+///
+/// Building with STIPPLE_TEST_ONE_ROW has it everywhere, for trying it out on Linux.
+pub const ONE_ROW: bool = cfg!(windows) || option_env!("STIPPLE_TEST_ONE_ROW").is_some();
 /// Height of the bar.
 pub const HEIGHT: f32 = 26.0;
+/// Height of the bar when it is the title bar too.
+pub const TITLE_HEIGHT: f32 = 32.0;
 /// A window that is lower than this has no room to spare, so the bar only shows with the pointer.
 pub const ROOM: f32 = 170.0;
 /// Below this width the titles don't fit, so there is one for everything.
-const WIDE: f32 = 250.0;
+const WIDE: f32 = 236.0;
+const ICON: f32 = 34.0;
+const NAME: f32 = 66.0;
 
 const SHUFFLE: [(u32, &str); 6] =
     [(0, "Off"), (30, "Every 30 seconds"), (60, "Every minute"), (180, "Every 3 minutes"), (600, "Every 10 minutes"), (1800, "Every 30 minutes")];
@@ -31,6 +40,12 @@ pub enum Action {
     About,
     LookForUpdates,
     Restart,
+    /// Moves the window along with the pointer.
+    Drag,
+    Minimize,
+    Maximize,
+    /// The menu that Windows has for every window, at this place.
+    WindowMenu(Pos2),
     Quit,
 }
 
@@ -60,6 +75,13 @@ const TITLES: [(&str, Entries); 5] = [
 ];
 const EVERYTHING: [(&str, Entries); 1] = [("Menu", |menu, ui| menu.everything(ui))];
 
+/// What the bar needs to be the title bar too.
+#[derive(Clone, Copy)]
+pub struct Title {
+    pub icon: egui::TextureId,
+    pub maximized: bool,
+}
+
 /// Using the bar with the keyboard, as Windows programs have it: Alt goes there and back, and Alt
 /// with a letter opens a menu.
 #[derive(Default)]
@@ -85,6 +107,10 @@ impl Bar {
         }
     }
 
+    pub fn alt_is_down(&self) -> bool {
+        self.alt
+    }
+
     /// Another key or a click, so Alt was not meant for the bar.
     pub fn other_input(&mut self) {
         self.alt_alone = false;
@@ -104,15 +130,21 @@ impl Bar {
     }
 
     /// Returns whether one of its menus is open.
-    pub fn show(&mut self, ui: &mut Ui, rect: Rect, opacity: f32, menu: &mut Menu) -> bool {
+    pub fn show(&mut self, ui: &mut Ui, rect: Rect, opacity: f32, title: Option<Title>, menu: &mut Menu) -> bool {
         let mut ui = ui.new_child(UiBuilder::new().max_rect(rect).id_salt("menu bar"));
         ui.set_opacity(opacity);
         ui.painter().rect_filled(rect, 0.0, Color32::from_gray(32));
-        let titles: &[(&str, Entries)] = if rect.width() < WIDE { &EVERYTHING } else { &TITLES };
+        let mut room = rect;
+        if let Some(title) = title {
+            room = title_bar(&mut ui, rect, title, &mut menu.actions);
+        }
+        let titles: &[(&str, Entries)] = if room.width() < WIDE { &EVERYTHING } else { &TITLES };
+        let mut ui = ui.new_child(UiBuilder::new().max_rect(room).id_salt("menus"));
         let underline = self.alt || self.active;
         menu::MenuBar::new().ui(&mut ui, |ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
-            ui.spacing_mut().button_padding = egui::vec2(9.0, 4.0);
+            ui.spacing_mut().button_padding = vec2(9.0, 4.0);
+            ui.spacing_mut().interact_size.y = room.height();
             ui.add_space(3.0);
             let shown: Vec<_> = titles
                 .iter()
@@ -177,6 +209,85 @@ impl Bar {
     }
 }
 
+/// The icon, the name and the buttons of the window. Returns the room between them for the menus.
+fn title_bar(ui: &mut Ui, rect: Rect, title: Title, actions: &mut Vec<Action>) -> Rect {
+    let whole = ui.interact(rect, ui.scope_id().with("title"), Sense::click_and_drag());
+    if whole.double_clicked() {
+        actions.push(Action::Maximize);
+    } else if whole.drag_started_by(egui::PointerButton::Primary) {
+        actions.push(Action::Drag);
+    } else if whole.secondary_clicked() {
+        actions.push(Action::WindowMenu(whole.interact_pointer_pos().unwrap_or(rect.left_bottom())));
+    }
+
+    // In a narrow window everything makes way for the menus and the buttons.
+    let width = if rect.width() >= 480.0 { 46.0 } else if rect.width() >= 330.0 { 34.0 } else { 30.0 };
+    let mut right = rect.right();
+    for (name, action) in [("Close", Action::Quit), (if title.maximized { "Restore" } else { "Maximize" }, Action::Maximize), ("Minimize", Action::Minimize)] {
+        let place = Rect::from_min_max(pos2(right - width, rect.top()), pos2(right, rect.bottom()));
+        right -= width;
+        let button = ui.interact(place, ui.scope_id().with(width as u32).with(right as i32), Sense::click());
+        button.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
+        let closes = matches!(action, Action::Quit);
+        let fill = match (button.is_pointer_button_down_on(), button.hovered(), closes) {
+            (true, _, true) => Color32::from_rgb(200, 64, 49),
+            (_, true, true) => Color32::from_rgb(196, 43, 28),
+            (true, ..) => Color32::from_gray(42),
+            (_, true, _) => Color32::from_gray(52),
+            _ => Color32::TRANSPARENT,
+        };
+        ui.painter().rect_filled(place, 0.0, fill);
+        sign(ui, place.center(), name);
+        if button.clicked() {
+            actions.push(action);
+        }
+    }
+
+    let mut left = rect.left();
+    let spare = right - left - ICON;
+    if spare >= 60.0 {
+        let place = Rect::from_center_size(pos2(left + 18.0, rect.center().y), vec2(16.0, 16.0));
+        ui.painter().image(title.icon, place, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
+        let icon = ui.interact(place.expand(6.0), ui.scope_id().with("icon"), Sense::click());
+        if icon.double_clicked() {
+            actions.push(Action::Quit);
+        } else if icon.clicked() || icon.secondary_clicked() {
+            actions.push(Action::WindowMenu(rect.left_bottom()));
+        }
+        left += ICON;
+    }
+    if spare >= WIDE + NAME {
+        let color = if ui.input(|i| i.focused) { Color32::WHITE } else { Color32::from_gray(140) };
+        ui.painter().text(pos2(left, rect.center().y), egui::Align2::LEFT_CENTER, "Stipple", egui::FontId::proportional(13.0), color);
+        left += NAME - 10.0;
+    }
+    Rect::from_min_max(pos2(left, rect.top()), pos2(right, rect.bottom()))
+}
+
+/// What is on the buttons of the window, sharp at any scaling.
+fn sign(ui: &Ui, center: Pos2, name: &str) {
+    let scale = ui.pixels_per_point();
+    let stroke = Stroke::new(scale.round().max(1.0) / scale, Color32::from_gray(235));
+    let half = (5.0 * scale).round() / scale;
+    let center = pos2(((center.x * scale).floor() + 0.5) / scale, ((center.y * scale).floor() + 0.5) / scale);
+    let square = Rect::from_center_size(center, vec2(half, half) * 2.0);
+    let painter = ui.painter();
+    match name {
+        "Minimize" => _ = painter.line_segment([square.left_center(), square.right_center()], stroke),
+        "Maximize" => _ = painter.rect_stroke(square, 1.0, stroke, StrokeKind::Middle),
+        "Restore" => {
+            let step = (2.0 * scale).round() / scale;
+            let front = Rect::from_min_max(square.min + vec2(0.0, step), square.max - vec2(step, 0.0));
+            painter.rect_stroke(front, 1.0, stroke, StrokeKind::Middle);
+            painter.line(vec![square.left_top() + vec2(step, 0.0), square.right_top(), square.right_bottom() - vec2(0.0, step)], stroke);
+        }
+        _ => {
+            painter.line_segment([square.left_top(), square.right_bottom()], stroke);
+            painter.line_segment([square.right_top(), square.left_bottom()], stroke);
+        }
+    }
+}
+
 /// A title, with a line under the letter that opens it.
 fn label(title: &str, underline: bool) -> egui::text::LayoutJob {
     let format = egui::TextFormat { color: Color32::from_gray(225), font_id: egui::FontId::proportional(13.0), ..Default::default() };
@@ -189,7 +300,7 @@ fn label(title: &str, underline: bool) -> egui::text::LayoutJob {
 
 /// In a small window a menu can be longer than the window.
 fn scrolling(ui: &mut Ui, entries: impl FnOnce(&mut Ui)) {
-    let room = (ui.ctx().content_rect().height() - HEIGHT - 14.0).max(60.0);
+    let room = (ui.ctx().content_rect().height() - TITLE_HEIGHT - 14.0).max(60.0);
     // Only the window sets a limit: a menu that doesn't fit below its title or the pointer moves up.
     egui::ScrollArea::vertical().max_height(room).min_scrolled_height(room).show(ui, |ui| {
         readable(ui);

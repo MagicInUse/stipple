@@ -98,10 +98,10 @@ seizures in people with photosensitive epilepsy. Stipple says so when you first 
 | Jump to a random scene | Space |
 | Change speed, colors and more | C |
 | Get help | F1 |
-| Move the window | Drag the picture |
+| Move the window | Drag the picture, or the row with the title |
 
 <div align="center">
-<img src="docs/menu-bar.jpg" alt="Stipple's menu bar with File, Listen, Scene, View and Help, and the open Scene menu">
+<img src="docs/menu-bar.jpg" alt="Stipple's menus in the title row: File, Listen, Scene, View and Help, and the open Scene menu">
 </div>
 
 - **File** starts Stipple when you log in and keeps the display awake.
@@ -109,6 +109,9 @@ seizures in people with photosensitive epilepsy. Stipple says so when you first 
 - **Scene** has all scenes, and can change them on a timer.
 - **View** has **Customize…**, full screen, the title bar, always on top, the frame rate, the graphics card and brightness.
 - **Help** explains all of this without internet, and has updates and **About Stipple**, which shows the version.
+
+On Windows the menus share one row with the title and the window buttons. Drag that row to move the window. On
+Linux your desktop draws the title bar, and the menus are below it.
 
 The menu bar fades to black together with the picture. In full screen, without a title bar and in very low
 windows it only shows while you move the mouse. To hide it, turn off **View > Menu bar**. Alt or a right-click
