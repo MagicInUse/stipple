@@ -113,6 +113,7 @@ pub struct Settings {
     pub keep_awake: bool,
     pub always_on_top: bool,
     pub title_bar: bool,
+    pub menu_bar: bool,
     pub fullscreen: bool,
     /// None until the user has chosen, which counts as never.
     pub updates: Option<Updates>,
@@ -140,6 +141,7 @@ impl Default for Settings {
             keep_awake: false,
             always_on_top: false,
             title_bar: true,
+            menu_bar: true,
             fullscreen: false,
             updates: None,
             knows_flashing: false,
@@ -173,6 +175,17 @@ pub fn config_home() -> Option<PathBuf> {
 
 pub fn folder() -> Option<PathBuf> {
     Some(config_home()?.join(if cfg!(target_os = "linux") { "stipple" } else { "Stipple" }))
+}
+
+/// That folder the way people type it.
+pub fn log_folder_hint() -> Option<&'static str> {
+    if cfg!(windows) {
+        Some(r"%APPDATA%\Stipple")
+    } else if cfg!(target_os = "linux") {
+        Some("~/.config/stipple")
+    } else {
+        None
+    }
 }
 
 impl Settings {

@@ -327,10 +327,8 @@ pub fn put_behind(window: &winit::window::Window, other: WindowId) {
 }
 
 pub fn window_icon() -> Option<winit::window::Icon> {
-    let mut image = png::Decoder::new(io::Cursor::new(include_bytes!("../assets/stipple.png"))).read_info().ok()?;
-    let mut pixels = vec![0; image.output_buffer_size()?];
-    let info = image.next_frame(&mut pixels).ok()?;
-    winit::window::Icon::from_rgba(pixels, info.width, info.height).ok()
+    let (pixels, width, height) = crate::platform::icon_pixels()?;
+    winit::window::Icon::from_rgba(pixels, width, height).ok()
 }
 
 #[cfg(test)]

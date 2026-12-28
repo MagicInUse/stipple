@@ -1,4 +1,4 @@
-//! The window: timing, keyboard, right-click menu, and resting when nothing plays.
+//! The window: timing, keyboard, what is drawn over the picture, and resting when nothing plays.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -6,17 +6,19 @@ use std::time::{Duration, Instant};
 use egui::{Align2, Color32, FontId, Sense, ViewportId};
 use winit::application::ApplicationHandler;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
-use winit::event::{ElementState, WindowEvent};
+use winit::event::{ElementState, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, NamedKey};
 use winit::window::{CursorIcon, Fullscreen, ResizeDirection, Window, WindowId, WindowLevel};
 
 use crate::analysis::{Analysis, HISTORY, approach};
-use crate::audio::{self, Available, DEMO_RATE, DemoTrack, Source};
+use crate::audio::{self, Available, DEMO_RATE, DemoTrack};
 use crate::customize::Panel;
 use crate::gpu::{self, Gpu, Renderer};
+use crate::help::{self, Help};
+use crate::menu::{self, Action, Bar, Menu, news_text};
 use crate::platform;
-use crate::scenes::{GROUPS, Scene, Stage};
+use crate::scenes::{Scene, Stage};
 use crate::settings::{Card, Quality, Settings, Updates};
 use crate::update::{self, Answer, News, Updater};
 
@@ -41,8 +43,8 @@ const NOTICE_SHOWS_FOR: Duration = Duration::from_secs(60);
 const NOTICE_PAUSE: Duration = Duration::from_secs(1);
 /// Without music for this long, the panel for changing scenes gets something to show.
 const PREVIEW_AFTER: f32 = 1.5;
-/// The panel closes when nobody has touched Stipple for this long. Left open it would burn in, and
-/// keep the picture from going dark and new versions from starting.
+/// Panels and menus close when nobody has touched Stipple for this long. Left open they would burn
+/// in, and keep the picture from going dark and new versions from starting.
 const PANEL_SHOWS_FOR: Duration = Duration::from_secs(5 * 60);
 const EDGE: f64 = 7.0;
 /// Restarting for a new version waits until nothing has played, and nobody has touched Stipple, for
@@ -50,8 +52,6 @@ const EDGE: f64 = 7.0;
 const QUIET_MOMENT: Duration = Duration::from_secs(60);
 /// Where it never gets quiet, a short gap in the picture after a day is better than no updates.
 const QUIET_ENOUGH_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
-const MAKER: &str = "https://magicapps.dev";
-const REPOSITORY: &str = env!("CARGO_PKG_REPOSITORY");
 /// How often to look whether the graphics driver is back, at first and when it takes long.
 const RECOVER_EVERY: Duration = Duration::from_secs(1);
 const RECOVER_EVERY_LATER: Duration = Duration::from_secs(60);
@@ -61,9 +61,6 @@ const STEADY_AFTER: Duration = Duration::from_secs(120);
 const LOSSES_IN_A_ROW: u32 = 3;
 /// How often to try with the same window before opening a new one.
 const TRIES_PER_WINDOW: u32 = 3;
-
-const SHUFFLE: [(u32, &str); 6] =
-    [(0, "Off"), (30, "Every 30 seconds"), (60, "Every minute"), (180, "Every 3 minutes"), (600, "Every 10 minutes"), (1800, "Every 30 minutes")];
 
 /// Starting again as a new version.
 #[derive(Clone, Copy)]
@@ -125,7 +122,12 @@ struct Screen {
     pointer: PhysicalPosition<f64>,
     cursor_shown: bool,
     menu_open: bool,
+    bar: Bar,
     panel: Panel,
+    help: Help,
+    about_open: bool,
+    icon: Option<egui::TextureHandle>,
+    small_icon: Option<egui::TextureHandle>,
     /// Plays, without a sound, while the panel is open and nothing else does.
     preview: Option<(DemoTrack, Vec<[f32; 2]>)>,
     quiet_for: f32,
@@ -174,16 +176,6 @@ struct Screen {
 enum Notice {
     Flashing,
     Updates,
-}
-
-/// What the menu asked for, applied once egui is done borrowing.
-enum Action {
-    Go(Scene),
-    Fullscreen,
-    Customize,
-    LookForUpdates,
-    Restart,
-    Quit,
 }
 
 impl ApplicationHandler for App {
@@ -258,18 +250,31 @@ struct Graphics {
 }
 
 /// The interface as it was drawn last. Its buffers are still on the GPU, so while nothing changes in
-/// the open panel it can be drawn again as it is.
+/// the menu bar and the open panels it can be drawn again as it is.
 ///
 /// Besides less work, that matters because `egui_wgpu` makes two buffers and throws them away every
 /// time it runs, and an Intel driver loses memory with each (see `Renderer::uploads`).
 struct Still {
     jobs: Vec<egui::ClippedPrimitive>,
     screen: egui_wgpu::ScreenDescriptor,
-    /// What the panel shows that can change without a click or key.
-    shows: (Scene, bool),
+    shows: Shows,
     /// When egui wants to run again by itself, for example for a blinking cursor.
     until: Option<Instant>,
 }
+
+/// What the interface shows that can change without a click or key.
+#[derive(Clone, Copy, PartialEq)]
+struct Shows {
+    scene: Scene,
+    preview: bool,
+    /// How visible the menu bar is, up to `BAR_STEPS`.
+    bar: u32,
+    /// The Customize panel, the help and the About window.
+    open: [bool; 3],
+}
+
+/// The menu bar fades with the picture in this many steps, because each is a run of the interface.
+const BAR_STEPS: u32 = 12;
 
 fn start_graphics(
     events: &ActiveEventLoop,
@@ -359,6 +364,23 @@ fn start_interface(window: &Window, gpu: &Gpu) -> egui_winit::State {
     )
 }
 
+/// Whether the system draws the title bar.
+fn decorated(settings: &Settings) -> bool {
+    settings.title_bar && !(menu::ONE_ROW && settings.menu_bar)
+}
+
+/// A title bar of our own gets the shadow and round corners that the system gives to windows with
+/// its title bar. Without any title bar the picture stays bare.
+fn frame_like_others(_window: &Window, _settings: &Settings) {
+    #[cfg(windows)]
+    {
+        use winit::platform::windows::{CornerPreference, WindowExtWindows};
+        let own = _settings.title_bar && !decorated(_settings);
+        _window.set_undecorated_shadow(own);
+        _window.set_corner_preference(if own { CornerPreference::Round } else { CornerPreference::Default });
+    }
+}
+
 /// A window as it was left, not shown yet. `focus` says whether it takes the keyboard when it is.
 fn make_window(events: &ActiveEventLoop, settings: &Settings, focus: bool) -> Result<Arc<Window>, String> {
     let mut attributes = Window::default_attributes()
@@ -366,7 +388,7 @@ fn make_window(events: &ActiveEventLoop, settings: &Settings, focus: bool) -> Re
         .with_window_icon(platform::window_icon())
         .with_inner_size(PhysicalSize::new(settings.size[0], settings.size[1]))
         .with_min_inner_size(PhysicalSize::new(160, 90))
-        .with_decorations(settings.title_bar)
+        .with_decorations(decorated(settings))
         .with_window_level(level(settings.always_on_top))
         .with_theme(Some(winit::window::Theme::Dark))
         .with_active(focus)
@@ -387,6 +409,7 @@ fn make_window(events: &ActiveEventLoop, settings: &Settings, focus: bool) -> Re
         attributes = attributes.with_position(PhysicalPosition::new(p[0], p[1]));
     }
     let window = Arc::new(events.create_window(attributes).map_err(|e| e.to_string())?);
+    frame_like_others(&window, settings);
     if settings.fullscreen {
         window.set_fullscreen(Some(Fullscreen::Borderless(None)));
     }
@@ -461,7 +484,12 @@ impl Screen {
             pointer: PhysicalPosition::default(),
             cursor_shown: true,
             menu_open: false,
+            bar: Bar::default(),
             panel: Panel::default(),
+            help: Help::default(),
+            about_open: false,
+            icon: None,
+            small_icon: None,
             preview: None,
             quiet_for: 0.0,
             unsaved: false,
@@ -497,6 +525,14 @@ impl Screen {
 
     /// Returns true when the program should end.
     fn on_event(&mut self, event: WindowEvent) -> bool {
+        // Egui must not see this one: a button at the edge would take it for a click.
+        if matches!(event, WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. })
+            && let Some(edge) = self.edge_under_pointer()
+        {
+            self.touched();
+            let _ = self.window.drag_resize_window(edge);
+            return false;
+        }
         let taken = self.egui.on_window_event(&self.window, &event).consumed;
         // Typing and scrolling in the panel is use too.
         if taken && matches!(event, WindowEvent::KeyboardInput { .. } | WindowEvent::MouseWheel { .. }) {
@@ -523,7 +559,10 @@ impl Screen {
                 self.remember_window();
             }
             // Bringing the window to the front is use too, even before the first click or key.
-            WindowEvent::Focused(_) => self.last_used = Instant::now(),
+            WindowEvent::Focused(_) => {
+                self.last_used = Instant::now();
+                self.bar.leave();
+            }
             WindowEvent::CursorMoved { position, .. } => {
                 // Windows repeats this event while the pointer rests; only real movement counts.
                 if (position.x - self.pointer.x).abs() + (position.y - self.pointer.y).abs() > 1.0 {
@@ -536,21 +575,28 @@ impl Screen {
                     }
                 }
             }
-            WindowEvent::MouseInput { state: ElementState::Pressed, .. } => {
-                self.last_pointer = Instant::now();
-                self.last_used = self.last_pointer;
-                self.next_frame = self.last_pointer;
-                if let Some(edge) = self.edge_under_pointer() {
-                    let _ = self.window.drag_resize_window(edge);
-                    self.release_pointer();
+            WindowEvent::MouseInput { state: ElementState::Pressed, .. } => self.touched(),
+            // Alt that was already down when the window got the keyboard is not meant for it.
+            WindowEvent::KeyboardInput { event, is_synthetic, .. } if event.logical_key == Key::Named(NamedKey::Alt) => {
+                if !event.repeat && !is_synthetic {
+                    self.last_used = Instant::now();
+                    self.next_frame = self.last_used;
+                    self.bar.alt(event.state == ElementState::Pressed);
                 }
             }
-            WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed && !taken => {
+            WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
                 self.last_used = Instant::now();
                 self.next_frame = self.last_used;
+                self.bar.other_input();
+                let opens_menu = matches!(event.logical_key.as_ref(), Key::Character(key) if self.bar.letter(key));
+                // The arrows move around in an open menu, and Esc closes only that.
+                if opens_menu || taken || self.menu_open {
+                    return false;
+                }
                 match event.logical_key.as_ref() {
                     Key::Named(NamedKey::ArrowRight) => self.go_to(self.stage.neighbour(1)),
                     Key::Named(NamedKey::ArrowLeft) => self.go_to(self.stage.neighbour(-1)),
+                    Key::Named(NamedKey::Space) if self.bar.alt_is_down() => self.window_menu(egui::pos2(0.0, self.bar_height())),
                     Key::Named(NamedKey::Space) if !event.repeat => {
                         let scene = self.stage.random_other();
                         self.go_to(scene);
@@ -559,6 +605,9 @@ impl Screen {
                         self.toggle_fullscreen();
                     }
                     Key::Character("c" | "C") if !event.repeat => self.panel.open = !self.panel.open,
+                    Key::Named(NamedKey::F1) if !event.repeat => self.help.open = !self.help.open,
+                    Key::Named(NamedKey::Escape) if self.about_open => self.about_open = false,
+                    Key::Named(NamedKey::Escape) if self.help.open => self.help.open = false,
                     Key::Named(NamedKey::Escape) if self.panel.open => self.panel.open = false,
                     Key::Named(NamedKey::Escape) if self.settings.fullscreen => self.toggle_fullscreen(),
                     _ => {}
@@ -568,6 +617,14 @@ impl Screen {
             _ => {}
         }
         false
+    }
+
+    /// A button of the mouse went down.
+    fn touched(&mut self) {
+        self.last_pointer = Instant::now();
+        self.last_used = self.last_pointer;
+        self.next_frame = self.last_pointer;
+        self.bar.other_input();
     }
 
     fn remember_window(&mut self) {
@@ -598,6 +655,50 @@ impl Screen {
         self.settings.save();
     }
 
+    fn panels(&self) -> [bool; 3] {
+        [self.panel.open, self.help.open, self.about_open]
+    }
+
+    /// Whether the menu bar has a place of its own above the picture. Otherwise it is drawn over the
+    /// picture, and only while the pointer moves.
+    fn bar_has_place(&self) -> bool {
+        let height = self.config.height as f32 / self.egui.egui_ctx().pixels_per_point();
+        self.settings.menu_bar && self.settings.title_bar && !self.settings.fullscreen && (menu::ONE_ROW || height >= menu::ROOM)
+    }
+
+    fn bar_is_title(&self) -> bool {
+        menu::ONE_ROW && self.bar_has_place()
+    }
+
+    /// In whole pixels, so that the picture begins right below it.
+    fn bar_height(&self) -> f32 {
+        let scale = self.egui.egui_ctx().pixels_per_point();
+        let height = if self.bar_is_title() { menu::TITLE_HEIGHT } else { menu::HEIGHT };
+        (height * scale).round() / scale
+    }
+
+    /// How many rows of the window that takes from the picture.
+    fn bar_rows(&self) -> u32 {
+        if self.bar_has_place() { (self.bar_height() * self.egui.egui_ctx().pixels_per_point()).round() as u32 } else { 0 }
+    }
+
+    fn window_menu(&self, at: egui::Pos2) {
+        let scale = self.egui.egui_ctx().pixels_per_point();
+        self.window.show_window_menu(PhysicalPosition::new((at.x * scale) as i32, (at.y * scale) as i32));
+    }
+
+    /// How visible the menu bar is, up to `BAR_STEPS`. It goes dark together with the picture.
+    fn bar_visible(&self, now: Instant) -> u32 {
+        let used = self.menu_open || now - self.last_pointer < CURSOR_HIDES_AFTER;
+        if self.bar.active || self.settings.menu_bar && used {
+            BAR_STEPS
+        } else if self.bar_has_place() {
+            (self.lit * BAR_STEPS as f32).round() as u32
+        } else {
+            0
+        }
+    }
+
     fn show_cursor(&mut self, show: bool) {
         if show != self.cursor_shown {
             self.window.set_cursor_visible(show);
@@ -607,13 +708,15 @@ impl Screen {
 
     /// Without a title bar the system gives no resize borders, so provide them.
     fn edge_under_pointer(&self) -> Option<ResizeDirection> {
-        if self.settings.title_bar || self.settings.fullscreen || self.menu_open {
+        if decorated(&self.settings) || self.settings.fullscreen || self.menu_open {
             return None;
         }
         let edge = EDGE * self.window.scale_factor();
         let (w, h) = (self.config.width as f64, self.config.height as f64);
         let PhysicalPosition { x, y } = self.pointer;
-        Some(match (x < edge, x > w - edge, y < edge, y > h - edge) {
+        // The buttons and menus at the top need the room.
+        let top = if self.bar_is_title() { edge * 0.6 } else { edge };
+        let found = match (x < edge, x > w - edge, y < top, y > h - edge) {
             (true, _, true, _) => ResizeDirection::NorthWest,
             (_, true, true, _) => ResizeDirection::NorthEast,
             (true, _, _, true) => ResizeDirection::SouthWest,
@@ -623,7 +726,13 @@ impl Screen {
             (_, _, true, _) => ResizeDirection::North,
             (_, _, _, true) => ResizeDirection::South,
             _ => return None,
-        })
+        };
+        (!self.window.is_maximized()).then_some(found)
+    }
+
+    fn drag(&mut self) {
+        let _ = self.window.drag_window();
+        self.release_pointer();
     }
 
     /// The system swallows the button release after a window drag, so tell egui about it.
@@ -696,6 +805,8 @@ impl Screen {
                 self.software = graphics.gpu.software;
                 (self.graphics, self.config) = (Some(graphics), config);
                 self.menu_open = false;
+                self.bar.leave();
+                (self.icon, self.small_icon) = (None, None);
                 self.ui_visible = true;
                 self.graphics_since = now;
                 self.next_frame = now;
@@ -747,7 +858,11 @@ impl Screen {
         let dt = (now - self.last_frame).as_secs_f32().clamp(0.001, 0.1);
         self.last_frame = now;
         if now - self.last_used > PANEL_SHOWS_FOR {
-            self.panel.open = false;
+            (self.panel.open, self.help.open, self.about_open) = (false, false, false);
+            self.bar.leave();
+            if self.menu_open {
+                egui::Popup::close_all(self.egui.egui_ctx());
+            }
         }
         self.listen(dt);
 
@@ -767,10 +882,11 @@ impl Screen {
         }
 
         let pointer_active = now - self.last_pointer < CURSOR_HIDES_AFTER;
-        if !pointer_active && !self.menu_open && !self.panel.open {
+        let in_use = self.menu_open || self.bar.active || self.panels().contains(&true);
+        if !pointer_active && !in_use {
             self.show_cursor(false);
         }
-        let needs_ui = pointer_active || self.menu_open || self.panel.open || now < self.name_until || now < self.message_until || self.notice(now).is_some() || self.hint().is_some();
+        let needs_ui = pointer_active || in_use || now < self.name_until || now < self.message_until || self.notice(now).is_some() || self.hint().is_some();
         let dark = self.lit < 0.004;
         if !self.settings.pause_when_covered || self.minimized {
             self.covered = false;
@@ -822,13 +938,13 @@ impl Screen {
         if let Some(answer) = updater.answer() {
             self.message = match (answer, news) {
                 (Answer::Failed, _) => "Stipple could not look for a new version. Are you online?".into(),
-                (Answer::Found, Some(news)) => news_text(news),
+                (Answer::Found, Some(news)) => news_text(news, self.settings.menu_bar),
                 _ => format!("Stipple {} is the newest version.", update::CURRENT),
             };
             self.message_until = now + NEWS_SHOWS_FOR;
             self.news_is_new = false;
         } else if self.news_is_new && self.lit > 0.9 && !self.covered && !self.minimized {
-            self.message = news.map(news_text).unwrap_or_default();
+            self.message = news.map(|news| news_text(news, self.settings.menu_bar)).unwrap_or_default();
             self.message_until = now + NEWS_SHOWS_FOR;
             self.news_is_new = false;
         }
@@ -839,7 +955,8 @@ impl Screen {
         self.settings.updates() == Updates::Full
             && matches!(self.news, Some(News::Installed(_)))
             && !self.menu_open
-            && !self.panel.open
+            && !self.bar.active
+            && !self.panels().contains(&true)
             && is_quiet_moment(self.audio.silent_for, now - self.last_used, now - self.news_since)
             // From there the new window would come up in front of the user.
             && !self.minimized
@@ -897,7 +1014,8 @@ impl Screen {
             // Sound alone doesn't show that the microphone is missing, so say it, but only once.
             return (status.incomplete && now < self.hint_until).then_some(status.text);
         }
-        Some(if status.listening { format!("{}\nPlay something, or right-click for options", status.text) } else { status.text })
+        let options = if self.settings.menu_bar { "pick something else under Listen" } else { "right-click for options" };
+        Some(if status.listening { format!("{}\nPlay something, or {options}", status.text) } else { status.text })
     }
 
     fn just_answered(&self, now: Instant) -> bool {
@@ -922,6 +1040,7 @@ impl Screen {
     fn draw(&mut self, dt: f32, needs_ui: bool) -> bool {
         use wgpu::CurrentSurfaceTexture as Next;
         let lines = self.quality().lines();
+        let top = self.bar_rows();
         let Some(graphics) = &mut self.graphics else { return false };
         let surface_texture = match graphics.surface.get_current_texture() {
             Next::Success(t) | Next::Suboptimal(t) => t,
@@ -941,13 +1060,13 @@ impl Screen {
         };
         let view = surface_texture.texture.create_view(&Default::default());
         let mut encoder = graphics.renderer.start(&graphics.gpu);
-        let size = [self.config.width as f32, self.config.height as f32];
+        let size = [self.config.width as f32, (self.config.height - top) as f32];
         let brightness = self.settings.brightness * self.lit;
         let (frame, strokes) = self.stage.frame(&self.audio, size, dt, brightness, &self.settings.motion, &self.settings.colors);
-        graphics.renderer.draw(&graphics.gpu, &mut encoder, &view, &frame, strokes, &self.audio, lines);
+        graphics.renderer.draw(&graphics.gpu, &mut encoder, &view, top, &frame, strokes, &self.audio, lines);
 
         // Input still has to reach egui while nothing of it is on screen.
-        let run_ui = needs_ui || self.ui_visible || !self.egui.egui_input().events.is_empty();
+        let run_ui = needs_ui || self.ui_visible || self.bar_visible(Instant::now()) > 0 || !self.egui.egui_input().events.is_empty();
         let actions = if run_ui && !self.draw_still(&mut encoder, &view) { self.draw_ui(&mut encoder, &view) } else { Vec::new() };
         let Some(Graphics { gpu, renderer, .. }) = &mut self.graphics else { return false };
         renderer.submit(gpu, encoder);
@@ -968,8 +1087,15 @@ impl Screen {
         for action in actions {
             match action {
                 Action::Go(scene) => self.go_to(scene),
+                Action::Step(step) => self.go_to(self.stage.neighbour(step)),
+                Action::Random => {
+                    let scene = self.stage.random_other();
+                    self.go_to(scene);
+                }
                 Action::Fullscreen => self.toggle_fullscreen(),
                 Action::Customize => self.panel.open = true,
+                Action::Help(topic) => self.help = Help { open: true, topic },
+                Action::About => self.about_open = true,
                 Action::LookForUpdates => {
                     if let Some(updater) = &self.updater {
                         updater.look();
@@ -981,28 +1107,36 @@ impl Screen {
                     self.restart = Some(Restart::Asked);
                     quit = true;
                 }
+                Action::Drag => self.drag(),
+                Action::Minimize => self.window.set_minimized(true),
+                Action::Maximize => self.window.set_maximized(!self.window.is_maximized()),
+                Action::WindowMenu(at) => self.window_menu(at),
                 Action::Quit => quit = true,
             }
         }
         quit
     }
 
-    /// Whether the panel is all there is to draw. Everything else comes and goes by itself.
-    fn panel_alone(&mut self) -> bool {
+    /// Whether the menu bar and panels are all there is to draw. Everything else comes and goes by itself.
+    fn is_still(&mut self) -> bool {
         let now = Instant::now();
-        self.panel.open
-            && !self.menu_open
+        !self.menu_open
+            && !self.bar.active
             && now >= self.name_until
             && now >= self.message_until
             && self.notice(now).is_none()
             && self.hint().is_none()
     }
 
-    /// Draws the panel again as it was, if nothing about it has changed. Returns whether it did.
+    fn shows(&self) -> Shows {
+        Shows { scene: self.stage.scene, preview: self.preview.is_some(), bar: self.bar_visible(Instant::now()), open: self.panels() }
+    }
+
+    /// Draws the interface again as it was, if nothing about it has changed. Returns whether it did.
     fn draw_still(&mut self, encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView) -> bool {
         let now = Instant::now();
-        let same = self.panel_alone() && self.egui.egui_input().events.is_empty();
-        let shows = (self.stage.scene, self.preview.is_some());
+        let same = self.is_still() && self.egui.egui_input().events.is_empty();
+        let shows = self.shows();
         let size = [self.config.width, self.config.height];
         let Some(Graphics { egui_renderer, still, .. }) = &mut self.graphics else { return false };
         match still {
@@ -1018,7 +1152,9 @@ impl Screen {
     }
 
     fn draw_ui(&mut self, encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView) -> Vec<Action> {
-        let alone = self.panel_alone();
+        let still_now = self.is_still();
+        // Taken before anything is drawn, so that what changes on the way is drawn the next time.
+        let shows = self.shows();
         let input = self.egui.take_egui_input(&self.window);
         let context = self.egui.egui_ctx().clone();
         let before = self.settings.clone();
@@ -1037,29 +1173,59 @@ impl Screen {
         let mut actions = Vec::new();
         let mut drag = false;
         let mut menu_open = false;
+        let bar_opacity = shows.bar as f32 / BAR_STEPS as f32;
+        let bar_height = self.bar_height();
+        let title = self.bar_is_title().then(|| menu::Title {
+            icon: self.small_icon.get_or_insert_with(|| context.load_texture("small icon", help::icon_image(3), egui::TextureOptions::LINEAR)).id(),
+            maximized: self.window.is_maximized(),
+        });
+        let drawn_with = self.graphics.as_ref().map(|g| g.gpu.description()).unwrap_or_default();
+        let nothing = Available::default();
+        let (bar, help, about_open, icon) = (&mut self.bar, &mut self.help, &mut self.about_open, &mut self.icon);
         let (settings, starts_with_system, scene) =
             (&mut self.settings, &mut self.starts_with_system, self.stage.scene);
         let (message, choice, panel, preview) = (&self.message, &mut self.choice, &mut self.panel, self.preview.is_some());
+        let live = matches!(self.feed, Feed::Live(_));
 
         let output = context.run_ui(input, |ui| {
-            let area = ui.max_rect();
-            let whole = ui.interact(area, ui.scope_id().with("picture"), Sense::click_and_drag());
+            let window = ui.max_rect();
+            let whole = ui.interact(window, ui.scope_id().with("picture"), Sense::click_and_drag());
             if whole.double_clicked() && !just_answered {
                 actions.push(Action::Fullscreen);
             }
             drag |= can_drag && whole.drag_started_by(egui::PointerButton::Primary);
-            menu_open = whole
-                .context_menu(|ui| {
-                    if let Some(news) = news {
-                        news_item(ui, news, &mut actions);
-                        ui.separator();
-                    }
-                    menu(ui, settings, starts_with_system, available.as_ref(), scene, can_update, &mut actions);
-                })
-                .is_some();
+            let mut menu = Menu {
+                settings: &mut *settings,
+                starts_with_system,
+                available: live.then_some(available.as_ref().unwrap_or(&nothing)),
+                scene,
+                can_update,
+                news,
+                actions: std::mem::take(&mut actions),
+                chosen: false,
+            };
+            menu_open = whole.context_menu(|ui| menu.right_click(ui)).is_some();
+            let (above, mut area) = window.split_top_bottom_at_y(window.top() + bar_height);
+            if bar_opacity > 0.0 {
+                menu_open |= bar.show(ui, above, bar_opacity, title, &mut menu);
+            }
+            actions = menu.actions;
+            if !settings.menu_bar && bar_opacity == 0.0 {
+                area = window;
+            }
+            // From here on everything stays clear of the bar.
+            let ui = &mut ui.new_child(egui::UiBuilder::new().max_rect(area));
 
             if panel.open {
                 panel.show(ui, settings, scene == Scene::Equalizer, preview);
+            }
+            if help.open {
+                help.show(ui);
+            }
+            if *about_open {
+                help::about(ui, about_open, icon, &drawn_with);
+            } else {
+                *icon = None;
             }
             match notice {
                 Some(Notice::Flashing) => flashing(ui, &mut settings.knows_flashing),
@@ -1108,8 +1274,7 @@ impl Screen {
             self.unsaved = false;
         }
         if drag {
-            let _ = self.window.drag_window();
-            self.release_pointer();
+            self.drag();
         }
 
         if self.edge_under_pointer().is_none() {
@@ -1135,7 +1300,7 @@ impl Screen {
             egui_renderer.free_texture(id);
         }
         textures.clear();
-        *still = (alone && !menu_open).then(|| Still { jobs, screen, shows: (self.stage.scene, preview), until: Instant::now().checked_add(again) });
+        *still = (still_now && !menu_open).then(|| Still { jobs, screen, shows, until: Instant::now().checked_add(again) });
         actions
     }
 
@@ -1149,8 +1314,15 @@ impl Screen {
         if self.settings.always_on_top != before.always_on_top {
             self.window.set_window_level(level(self.settings.always_on_top));
         }
-        if self.settings.title_bar != before.title_bar {
-            self.window.set_decorations(self.settings.title_bar);
+        if (self.settings.title_bar, self.settings.menu_bar) != (before.title_bar, before.menu_bar) {
+            self.window.set_decorations(decorated(&self.settings));
+            frame_like_others(&self.window, &self.settings);
+        }
+        if before.menu_bar && !self.settings.menu_bar {
+            self.message = "To get to the menus, press Alt or right-click the picture.".into();
+            self.message_until = Instant::now() + NEWS_SHOWS_FOR;
+        } else if !before.menu_bar && self.settings.menu_bar {
+            self.message_until = Instant::now();
         }
         if self.settings.updates != before.updates
             && let Some(updater) = &self.updater
@@ -1184,49 +1356,11 @@ fn interface_pass(encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView) 
         .forget_lifetime()
 }
 
-fn source_menu(ui: &mut egui::Ui, source: &mut Source, available: &Available) {
-    ui.set_min_width(230.0);
-    ui.set_max_width(380.0);
-    egui::ScrollArea::vertical().max_height((ui.ctx().content_rect().height() - 40.0).max(80.0)).show(ui, |ui| {
-        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-        ui.selectable_value(source, Source::Everything, "Everything you hear");
-        ui.selectable_value(source, Source::EverythingAndVoice, "Everything you hear & say").on_hover_text("Adds your default microphone");
-        if !available.ready {
-            ui.weak("Looking for apps and devices…");
-            return;
-        }
-        let (is_app, is_output, is_input) = (
-            matches!(source, Source::App { .. }),
-            matches!(source, Source::Output(_)),
-            matches!(source, Source::Input(_)),
-        );
-        // Keep the current choice in view even when it is closed or unplugged.
-        let mut group = |ui: &mut egui::Ui, title: &str, mut listed: Vec<Source>, belongs: bool, gone: &str| {
-            let absent = belongs && !listed.contains(source);
-            if absent {
-                listed.push(source.clone());
-            }
-            if listed.is_empty() {
-                return;
-            }
-            ui.add_space(6.0);
-            ui.weak(title);
-            for (i, item) in listed.iter().enumerate() {
-                let label = if absent && i + 1 == listed.len() { format!("{} ({gone})", item.name()) } else { item.name().to_string() };
-                ui.selectable_value(source, item.clone(), label);
-            }
-        };
-        let apps = available.apps.iter().map(|a| Source::App { exe: a.exe.clone(), name: a.name.clone() }).collect();
-        group(ui, "Only this app", apps, is_app, "closed or silent");
-        group(ui, "Output device", available.outputs.iter().cloned().map(Source::Output).collect(), is_output, "not connected");
-        group(ui, "Microphone or other input", available.inputs.iter().cloned().map(Source::Input).collect(), is_input, "not connected");
-    });
-}
-
 /// A panel at the top of the picture.
 fn panel(ui: &mut egui::Ui, title: &str, text: &str, buttons: impl FnOnce(&mut egui::Ui)) {
     let room = ui.max_rect().width() - 40.0;
-    egui::Area::new(egui::Id::unique("notice")).anchor(Align2::CENTER_TOP, egui::vec2(0.0, 16.0)).show(ui.ctx(), |ui| {
+    let below_bar = ui.max_rect().top() - ui.ctx().content_rect().top();
+    egui::Area::new(egui::Id::unique("notice")).anchor(Align2::CENTER_TOP, egui::vec2(0.0, below_bar + 16.0)).show(ui.ctx(), |ui| {
         egui::Frame::popup(ui.style()).show(ui, |ui| {
             ui.set_max_width(room.clamp(120.0, 340.0));
             ui.strong(title);
@@ -1245,7 +1379,7 @@ fn flashing(ui: &mut egui::Ui, known: &mut bool) {
 
 /// Asks once how new versions should get here. What applies without an answer is selected.
 fn question(ui: &mut egui::Ui, choice: &mut Updates, answer: &mut Option<Updates>) {
-    let text = "Stipple gets new versions from GitHub and goes online for nothing else. You can change this in the menu.";
+    let text = "Stipple gets new versions from GitHub and goes online for nothing else. You can change this under Help > Updates.";
     panel(ui, "How should Stipple update?", text, |ui| {
         for (updates, label) in Updates::ALL {
             ui.radio_value(choice, updates, label);
@@ -1256,164 +1390,10 @@ fn question(ui: &mut egui::Ui, choice: &mut Updates, answer: &mut Option<Updates
     });
 }
 
-fn update_menu(ui: &mut egui::Ui, settings: &mut Settings, actions: &mut Vec<Action>) {
-    for (updates, label) in Updates::ALL {
-        if ui.radio(settings.updates() == updates, label).clicked() {
-            settings.updates = Some(updates);
-        }
-    }
-    ui.separator();
-    let online = settings.updates() != Updates::Never;
-    let look = ui.add_enabled(online, egui::Button::new("Check for updates"));
-    if look.on_disabled_hover_text("Choose something other than \"No internet\" first").clicked() {
-        actions.push(Action::LookForUpdates);
-        ui.close();
-    }
-}
-
-fn news_text(news: News) -> String {
-    match news {
-        News::Installed(version) => format!("Stipple {version} is ready. Right-click to restart."),
-        News::Available(version) => format!("Stipple {version} is out. Right-click to get it."),
-    }
-}
-
 /// Whether hardly anyone would notice a restart now. All of these are how long something is ago or
 /// has lasted: the silence, the last use of Stipple, and the arrival of the new version.
 fn is_quiet_moment(silent_for: f32, used: Duration, ready: Duration) -> bool {
     used >= QUIET_MOMENT && (silent_for >= QUIET_MOMENT.as_secs_f32() || ready >= QUIET_ENOUGH_AFTER)
-}
-
-fn about(ui: &mut egui::Ui) {
-    let open = |ui: &mut egui::Ui, label: &str, hover: &str, target: &str| {
-        if ui.button(label).on_hover_text(hover).clicked() {
-            platform::open(target.as_ref());
-            ui.close();
-        }
-    };
-    ui.set_min_width(170.0);
-    ui.strong(format!("Stipple {}", update::CURRENT));
-    if ui.link("by MagicApps").on_hover_text(MAKER).clicked() {
-        platform::open(MAKER.as_ref());
-        ui.close();
-    }
-    ui.separator();
-    open(ui, "Stipple on GitHub…", REPOSITORY, REPOSITORY);
-    open(ui, "Report a problem…", "Opens GitHub in your browser", concat!(env!("CARGO_PKG_REPOSITORY"), "/issues/new"));
-    if let Some(folder) = crate::settings::folder()
-        && ui.button("Show the log…").on_hover_text("Opens the folder with stipple.log, which helps when reporting a problem").clicked()
-    {
-        platform::open(folder.as_os_str());
-        ui.close();
-    }
-    open(ui, "Licenses…", "Stipple is free under the MIT license, and built on other open source parts", &format!("{REPOSITORY}/blob/v{}/licenses/THIRD-PARTY.txt", update::CURRENT));
-    ui.separator();
-    ui.weak("Some scenes flash quickly.");
-}
-
-fn news_item(ui: &mut egui::Ui, news: News, actions: &mut Vec<Action>) {
-    match news {
-        News::Installed(version) => {
-            if ui.button(format!("Restart as Stipple {version}")).on_hover_text("The new version is in place and starts next time").clicked() {
-                actions.push(Action::Restart);
-            }
-        }
-        News::Available(version) => {
-            if ui.button(format!("Get Stipple {version}…")).on_hover_text("Opens the download page: Stipple can't replace itself here").clicked() {
-                update::open_page();
-                ui.close();
-            }
-        }
-    }
-}
-
-fn menu(
-    ui: &mut egui::Ui,
-    settings: &mut Settings,
-    starts_with_system: &mut bool,
-    available: Option<&Available>,
-    now: Scene,
-    can_update: bool,
-    actions: &mut Vec<Action>,
-) {
-    ui.set_min_width(190.0);
-    if let Some(available) = available {
-        ui.menu_button("Listen to", |ui| source_menu(ui, &mut settings.source, available));
-        ui.separator();
-    }
-    for (group, scenes) in GROUPS {
-        if let [only] = scenes {
-            if ui.selectable_label(*only == now, group).clicked() {
-                actions.push(Action::Go(*only));
-            }
-            continue;
-        }
-        ui.menu_button(group, |ui| {
-            for &scene in scenes {
-                if ui.selectable_label(scene == now, scene.name()).clicked() {
-                    actions.push(Action::Go(scene));
-                }
-            }
-        });
-    }
-    ui.menu_button("Change scene by itself", |ui| {
-        for (seconds, label) in SHUFFLE {
-            ui.selectable_value(&mut settings.shuffle_seconds, seconds, label);
-        }
-    });
-    if ui.button("Customize…").on_hover_text("Speed, colors and more (C)").clicked() {
-        actions.push(Action::Customize);
-        ui.close();
-    }
-    ui.separator();
-    if ui.button("Full screen").on_hover_text("F11 or double-click").clicked() {
-        actions.push(Action::Fullscreen);
-        ui.close();
-    }
-    ui.checkbox(&mut settings.always_on_top, "Always on top");
-    ui.checkbox(&mut settings.title_bar, "Title bar");
-    ui.checkbox(&mut settings.fade_when_quiet, "Fade to black when quiet");
-    if cfg!(any(windows, target_os = "linux")) {
-        ui.checkbox(&mut settings.pause_when_covered, "Pause when covered")
-            .on_hover_text("Turn this off if you record or share this window while it is behind others");
-    }
-    ui.checkbox(&mut settings.keep_awake, "Keep the display awake");
-    if cfg!(any(windows, target_os = "linux")) {
-        let mut on = *starts_with_system;
-        let label = if cfg!(windows) { "Start with Windows" } else { "Start when I log in" };
-        if ui.checkbox(&mut on, label).changed() {
-            match platform::set_starts_with_system(on) {
-                Ok(()) => *starts_with_system = on,
-                Err(e) => log::warn!("could not change starting at login: {e}"),
-            }
-        }
-    }
-    if can_update {
-        ui.menu_button("Updates", |ui| update_menu(ui, settings, actions));
-    }
-    ui.menu_button("Quality", |ui| {
-        for (quality, label) in Quality::ALL {
-            ui.selectable_value(&mut settings.quality, quality, label);
-        }
-    });
-    ui.menu_button("Graphics card", |ui| {
-        let mut card = settings.card;
-        for (choice, label) in Card::ALL {
-            ui.selectable_value(&mut card, choice, label).on_hover_text("For computers with two. Stipple starts again to change it.");
-        }
-        if card != settings.card {
-            settings.card_on_trial = Some((card, false));
-        }
-    });
-    ui.horizontal(|ui| {
-        ui.label("Brightness");
-        ui.add(egui::Slider::new(&mut settings.brightness, 0.1..=1.0).show_value(false));
-    });
-    ui.separator();
-    ui.menu_button("About Stipple", about);
-    if ui.button("Quit").clicked() {
-        actions.push(Action::Quit);
-    }
 }
 
 #[cfg(test)]

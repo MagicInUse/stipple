@@ -53,6 +53,7 @@ pub struct Gpu {
     /// What it draws with, to go back to after a loss.
     pub backend: wgpu::Backends,
     pub card: Card,
+    name: String,
     lost: Arc<AtomicBool>,
 }
 
@@ -126,6 +127,17 @@ impl Gpu {
         self.lost.store(true, Ordering::Release);
     }
 
+    /// The graphics card and the way it is used, for people to read.
+    pub fn description(&self) -> String {
+        let way = match self.backend {
+            wgpu::Backends::DX12 => "DirectX 12",
+            wgpu::Backends::VULKAN => "Vulkan",
+            wgpu::Backends::GL => "OpenGL",
+            _ => "another way",
+        };
+        format!("{} ({way})", self.name)
+    }
+
     pub fn new(instance: &wgpu::Instance, surface: Option<&wgpu::Surface>, card: Card) -> Result<(Self, wgpu::Adapter), String> {
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             // This runs all day, so prefer the frugal GPU where there are two, unless told otherwise.
@@ -171,7 +183,7 @@ impl Gpu {
         });
         let info = adapter.get_info();
         let (software, backend) = (info.device_type == wgpu::DeviceType::Cpu, info.backend.into());
-        Ok((Self { device, queue, software, backend, card, lost }, adapter))
+        Ok((Self { device, queue, software, backend, card, name: info.name, lost }, adapter))
     }
 }
 
@@ -361,13 +373,14 @@ impl Renderer {
         self.submitted = [self.submitted[1].take(), Some(index)];
     }
 
-    /// Draws one frame into `target`. The moving picture is computed at up to `max_lines` rows
+    /// Draws one frame into `target`, below as many empty rows as `top` says. The moving picture is computed at up to `max_lines` rows
     /// and scaled; bars are always drawn at full resolution.
     pub fn draw(
         &mut self,
         gpu: &Gpu,
         encoder: &mut wgpu::CommandEncoder,
         target: &wgpu::TextureView,
+        top: u32,
         frame: &Frame,
         strokes: &[Vertex],
         audio: &Analysis,
@@ -445,6 +458,7 @@ impl Renderer {
         }
         {
             let mut pass = begin(encoder, target);
+            pass.set_viewport(0.0, top as f32, frame.size[0], frame.size[1], 0.0, 1.0);
             pass.set_pipeline(&self.present);
             pass.set_bind_group(0, &pictures.groups[pictures.newest], &[]);
             pass.draw(0..3, 0..1);

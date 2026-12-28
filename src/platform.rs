@@ -8,6 +8,14 @@ pub fn open(target: &std::ffi::OsStr) {
     }
 }
 
+/// The icon as RGBA, with its width and height.
+pub fn icon_pixels() -> Option<(Vec<u8>, u32, u32)> {
+    let mut image = png::Decoder::new(std::io::Cursor::new(include_bytes!("../assets/stipple.png"))).read_info().ok()?;
+    let mut pixels = vec![0; image.output_buffer_size()?];
+    let info = image.next_frame(&mut pixels).ok()?;
+    Some((pixels, info.width, info.height))
+}
+
 /// Starting at login needs the full path of the program, which is wrong once its folder has moved.
 /// A path that still leads to a program may be another copy of Stipple, so that one stays.
 pub fn follow_move() -> std::io::Result<()> {
