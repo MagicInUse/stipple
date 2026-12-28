@@ -1,6 +1,6 @@
 //! The menu bar and the right-click menu. Both are made of the same entries.
 
-use egui::{Button, Color32, FocusDirection, Id, Key, Pos2, Popup, Rect, Sense, Stroke, StrokeKind, Ui, UiBuilder, containers::menu, pos2, vec2};
+use egui::{Button, Color32, FocusDirection, Frame, Id, Key, Pos2, Popup, Rect, Sense, Stroke, StrokeKind, Ui, UiBuilder, containers::menu, pos2, vec2};
 
 use crate::audio::{Available, Source};
 use crate::help::Topic;
@@ -22,6 +22,12 @@ pub const TITLE_HEIGHT: f32 = 32.0;
 pub const ROOM: f32 = 170.0;
 /// Below this width the titles don't fit, so there is one for everything.
 const WIDE: f32 = 236.0;
+/// A submenu gets at least this much, even if it then has to cover a part of its menu.
+const NARROW: f32 = 170.0;
+/// Between a menu and its submenu.
+const GAP: f32 = 2.0;
+/// Names of devices can be long.
+const SOURCES: f32 = 380.0;
 const ICON: f32 = 34.0;
 const NAME: f32 = 66.0;
 
@@ -68,7 +74,7 @@ type Entries = fn(&mut Menu, &mut Ui);
 /// Each title starts with the letter that opens it together with Alt.
 const TITLES: [(&str, Entries); 5] = [
     ("File", |menu, ui| menu.file(ui)),
-    ("Listen", |menu, ui| menu.listen(ui)),
+    ("Listen", |menu, ui| menu.listen(ui, SOURCES)),
     ("Scene", |menu, ui| menu.scene(ui)),
     ("View", |menu, ui| menu.view(ui)),
     ("Help", |menu, ui| menu.help(ui)),
@@ -308,6 +314,61 @@ fn scrolling(ui: &mut Ui, entries: impl FnOnce(&mut Ui)) {
     });
 }
 
+/// An entry that opens a menu beside its own, whose entries get to know how wide they can be.
+///
+/// Where there is no room beside it, egui's own submenus open below their entry, on top of the ones
+/// that follow. This one gets narrower instead.
+fn submenu(ui: &mut Ui, text: &str, entries: impl FnOnce(&mut Ui, f32)) {
+    let id = menu::SubMenu::id_from_widget_id(ui.next_auto_id());
+    let (open, menu) = menu::MenuState::from_ui(ui, |state, stack| (state.open_item == Some(id), stack.unique_id));
+    let inactive = ui.visuals().widgets.inactive;
+    if open {
+        ui.visuals_mut().widgets.inactive = ui.visuals().widgets.open;
+    }
+    let mut button = ui.add(Button::new(text).right_text(menu::SubMenuButton::arrow_atom(None)));
+    ui.visuals_mut().widgets.inactive = inactive;
+
+    let margin = Frame::menu(ui.style()).total_margin().sum();
+    let window = ui.ctx().content_rect().shrink(1.0);
+    let menu = ui.ctx().read_response(menu).map_or(button.rect, |menu| menu.rect);
+    let widest = widest_beside(window, menu);
+    // Its size is known once it has been laid out, which egui does before it shows it.
+    if let Some(size) = ui.ctx().memory(|m| m.area_rect(id)).map(|area| area.size()) {
+        let place = beside(window, menu, button.rect.top() - margin.y * 0.5, size);
+        // Egui puts it to the right of this, with its frame around it.
+        let anchor = pos2(place.x - margin.x * 0.5 - GAP, place.y + margin.y * 0.5);
+        button.interact_rect = Rect::from_min_max(anchor - vec2(1.0, 0.0), anchor + vec2(0.0, 1.0));
+    }
+    menu::SubMenu::new().config(menu::MenuConfig::new().submenu_gap(GAP)).show(ui, &button, |ui| {
+        let widest = widest - margin.x;
+        // Any wider than it already is, and its entries would fill that.
+        if ui.available_width() > widest {
+            ui.set_max_width(widest);
+        }
+        scrolling(ui, |ui| entries(ui, widest));
+    });
+}
+
+fn widest_beside(window: Rect, menu: Rect) -> f32 {
+    let (left, right) = (menu.left() - window.left(), window.right() - menu.right());
+    (left.max(right) - GAP).max(NARROW)
+}
+
+/// Where a submenu of this size goes: right of its menu, else left of it, else over as little of it as possible.
+fn beside(window: Rect, menu: Rect, top: f32, size: egui::Vec2) -> Pos2 {
+    let (left, right) = (menu.left() - GAP - size.x, menu.right() + GAP);
+    let x = if right + size.x <= window.right() {
+        right
+    } else if left >= window.left() {
+        left
+    } else if menu.left() - window.left() > window.right() - menu.right() {
+        window.left()
+    } else {
+        window.right() - size.x
+    };
+    pos2(x.max(window.left()), top.min(window.bottom() - size.y).max(window.top()))
+}
+
 /// Plain text in egui's dark look is rather dim.
 pub fn readable(ui: &mut Ui) {
     ui.visuals_mut().widgets.noninteractive.fg_stroke.color = Color32::from_gray(185);
@@ -348,7 +409,7 @@ impl Menu<'_> {
         ui.set_min_width(190.0);
         self.update_ready(ui);
         if self.available.is_some() {
-            ui.menu_button("Listen to", |ui| scrolling(ui, |ui| self.listen(ui)));
+            submenu(ui, "Listen to", |ui, widest| self.listen(ui, widest));
             ui.separator();
         }
         self.scenes(ui);
@@ -356,7 +417,7 @@ impl Menu<'_> {
         self.customize(ui);
         self.full_screen(ui);
         ui.separator();
-        ui.menu_button("View", |ui| scrolling(ui, |ui| self.window_and_drawing(ui)));
+        submenu(ui, "View", |ui, _| self.window_and_drawing(ui));
         self.at_login(ui);
         self.keep_awake(ui);
         self.updates(ui);
@@ -373,10 +434,10 @@ impl Menu<'_> {
         self.quit(ui);
     }
 
-    fn listen(&mut self, ui: &mut Ui) {
-        ui.set_min_width(230.0);
+    fn listen(&mut self, ui: &mut Ui, widest: f32) {
+        ui.set_min_width(230.0_f32.min(widest));
         match self.available {
-            Some(available) => sources(ui, &mut self.settings.source, available),
+            Some(available) => sources(ui, widest, &mut self.settings.source, available),
             None => _ = ui.weak("This is the demo, which plays a silent track."),
         }
     }
@@ -401,7 +462,7 @@ impl Menu<'_> {
     }
 
     fn window_and_drawing(&mut self, ui: &mut Ui) {
-        ui.set_min_width(210.0);
+        ui.set_min_width(210.0_f32.min(ui.available_width()));
         self.window(ui);
         ui.separator();
         self.resting(ui);
@@ -422,8 +483,10 @@ impl Menu<'_> {
             self.actions.push(Action::Help(Topic::Trouble));
         }
         ui.separator();
-        self.updates(ui);
-        ui.separator();
+        if self.can_update {
+            self.updates(ui);
+            ui.separator();
+        }
         if entry(ui, "About Stipple", "").clicked() {
             self.actions.push(Action::About);
         }
@@ -463,7 +526,7 @@ impl Menu<'_> {
                 }
                 continue;
             }
-            ui.menu_button(group, |ui| {
+            submenu(ui, group, |ui, _| {
                 for &scene in scenes {
                     if ui.selectable_label(scene == self.scene, scene.name()).clicked() {
                         self.actions.push(Action::Go(scene));
@@ -474,7 +537,7 @@ impl Menu<'_> {
     }
 
     fn shuffle(&mut self, ui: &mut Ui) {
-        ui.menu_button("Change scene by itself", |ui| {
+        submenu(ui, "Change scene by itself", |ui, _| {
             for (seconds, label) in SHUFFLE {
                 ui.selectable_value(&mut self.settings.shuffle_seconds, seconds, label);
             }
@@ -529,7 +592,7 @@ impl Menu<'_> {
         if !self.can_update {
             return;
         }
-        ui.menu_button("Updates", |ui| {
+        submenu(ui, "Updates", |ui, _| {
             for (updates, label) in Updates::ALL {
                 if ui.radio(self.settings.updates() == updates, label).clicked() {
                     self.settings.updates = Some(updates);
@@ -545,12 +608,12 @@ impl Menu<'_> {
     }
 
     fn drawing(&mut self, ui: &mut Ui) {
-        ui.menu_button("Quality", |ui| {
+        submenu(ui, "Quality", |ui, _| {
             for (quality, label) in Quality::ALL {
                 ui.selectable_value(&mut self.settings.quality, quality, label);
             }
         });
-        ui.menu_button("Graphics card", |ui| {
+        submenu(ui, "Graphics card", |ui, _| {
             let mut card = self.settings.card;
             for (choice, label) in Card::ALL {
                 ui.selectable_value(&mut card, choice, label).on_hover_text("For computers with two. Stipple starts again to change it.");
@@ -572,8 +635,8 @@ impl Menu<'_> {
     }
 }
 
-fn sources(ui: &mut Ui, source: &mut Source, available: &Available) {
-    ui.set_max_width(380.0);
+fn sources(ui: &mut Ui, widest: f32, source: &mut Source, available: &Available) {
+    ui.set_max_width(widest.min(SOURCES));
     ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
     ui.selectable_value(source, Source::Everything, "Everything you hear");
     ui.selectable_value(source, Source::EverythingAndVoice, "Everything you hear & say").on_hover_text("Adds your default microphone");
@@ -608,6 +671,34 @@ fn sources(ui: &mut Ui, source: &mut Source, available: &Available) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Places a submenu that would like to be this wide.
+    fn place(window: f32, menu: (f32, f32), wish: f32) -> (Rect, Rect) {
+        let window = Rect::from_min_size(Pos2::ZERO, vec2(window, 400.0));
+        let menu = Rect::from_min_max(pos2(menu.0, 32.0), pos2(menu.1, 180.0));
+        let size = vec2(wish.min(widest_beside(window, menu)), 140.0);
+        let place = Rect::from_min_size(beside(window, menu, 110.0, size), size);
+        assert!(window.contains_rect(place), "{place} is not in the window");
+        (menu, place)
+    }
+
+    #[test]
+    fn a_submenu_leaves_its_menu_uncovered() {
+        for window in (460..1400).step_by(7) {
+            let (menu, place) = place(window as f32, (283.0, 487.0_f32.min(window as f32)), 324.0);
+            assert!(!menu.intersects(place), "covered in a window {window} wide");
+        }
+        // On the right if there is a choice.
+        assert_eq!(place(1400.0, (500.0, 700.0), 324.0).1.left(), 702.0);
+    }
+
+    #[test]
+    fn without_room_a_submenu_leaves_a_strip_of_its_menu() {
+        for left in (0..=200).step_by(5) {
+            let (menu, place) = place(400.0, (left as f32, left as f32 + 200.0), 324.0);
+            assert!((menu.left() - place.left()).abs() >= 25.0 || !menu.intersects(place), "nothing left of a menu at {left}");
+        }
+    }
 
     #[test]
     fn alt_alone_goes_to_the_bar_and_back() {

@@ -9,7 +9,7 @@ use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, NamedKey};
-use winit::window::{CursorIcon, Fullscreen, ResizeDirection, Window, WindowId, WindowLevel};
+use winit::window::{Fullscreen, ResizeDirection, Window, WindowId, WindowLevel};
 
 use crate::analysis::{Analysis, HISTORY, approach};
 use crate::audio::{self, Available, DEMO_RATE, DemoTrack};
@@ -364,6 +364,19 @@ fn start_interface(window: &Window, gpu: &Gpu) -> egui_winit::State {
     )
 }
 
+fn resize_icon(edge: ResizeDirection) -> egui::CursorIcon {
+    match edge {
+        ResizeDirection::North => egui::CursorIcon::ResizeNorth,
+        ResizeDirection::NorthEast => egui::CursorIcon::ResizeNorthEast,
+        ResizeDirection::East => egui::CursorIcon::ResizeEast,
+        ResizeDirection::SouthEast => egui::CursorIcon::ResizeSouthEast,
+        ResizeDirection::South => egui::CursorIcon::ResizeSouth,
+        ResizeDirection::SouthWest => egui::CursorIcon::ResizeSouthWest,
+        ResizeDirection::West => egui::CursorIcon::ResizeWest,
+        ResizeDirection::NorthWest => egui::CursorIcon::ResizeNorthWest,
+    }
+}
+
 /// Whether the system draws the title bar.
 fn decorated(settings: &Settings) -> bool {
     settings.title_bar && !(menu::ONE_ROW && settings.menu_bar)
@@ -570,9 +583,6 @@ impl Screen {
                     self.last_pointer = Instant::now();
                     self.last_used = self.last_pointer;
                     self.show_cursor(true);
-                    if let Some(edge) = self.edge_under_pointer() {
-                        self.window.set_cursor(CursorIcon::from(edge));
-                    }
                 }
             }
             WindowEvent::MouseInput { state: ElementState::Pressed, .. } => self.touched(),
@@ -1187,7 +1197,7 @@ impl Screen {
         let (message, choice, panel, preview) = (&self.message, &mut self.choice, &mut self.panel, self.preview.is_some());
         let live = matches!(self.feed, Feed::Live(_));
 
-        let output = context.run_ui(input, |ui| {
+        let mut output = context.run_ui(input, |ui| {
             let window = ui.max_rect();
             let whole = ui.interact(window, ui.scope_id().with("picture"), Sense::click_and_drag());
             if whole.double_clicked() && !just_answered {
@@ -1277,9 +1287,11 @@ impl Screen {
             self.drag();
         }
 
-        if self.edge_under_pointer().is_none() {
-            self.egui.handle_platform_output(&self.window, output.platform_output);
+        // Only egui may set the pointer's icon: it remembers the last one and skips setting it again.
+        if let Some(edge) = self.edge_under_pointer() {
+            output.platform_output.cursor_icon = resize_icon(edge);
         }
+        self.egui.handle_platform_output(&self.window, output.platform_output);
         let again = output.viewport_output.get(&ViewportId::ROOT).map_or(Duration::ZERO, |v| v.repaint_delay);
         let jobs = context.tessellate(output.shapes, output.pixels_per_point);
         self.ui_visible = !jobs.is_empty();
