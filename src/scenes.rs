@@ -399,7 +399,16 @@ impl Scene {
                 palette: palette([0x06021c, 0x4b1590, 0xe0325e, 0xffa22e, 0xfff6c8]),
                 ..base
             },
-            Scene::Vectorscope => Look { zoom: 1.004, decay: 0.90, fade: 0.002, gain: 1.8, vignette: 0.3, ..base },
+            Scene::Vectorscope => Look {
+                zoom: 1.006 + 0.003 * a.bass,
+                rotate: 0.006 * (t * 0.23).sin(),
+                decay: 0.955,
+                fade: 0.0025,
+                blur: 0.08,
+                gain: 1.7,
+                vignette: 0.3,
+                ..base
+            },
             Scene::Epicycles => Look { zoom: 1.004 + 0.003 * a.bass, decay: 0.90, gain: 2.0, ..base },
             Scene::Spirograph => Look {
                 zoom: 1.006 + 0.004 * a.bass,
@@ -448,6 +457,26 @@ struct Firefly {
     band: f32,
 }
 
+/// The vectorscope draws a closed curve through this many points...
+const KNOTS: usize = 16;
+/// ...and this many of them, each one following the one before.
+const RIBBONS: usize = 3;
+/// How many shapes a beat can leave around the vectorscope at once.
+const DOODLES: usize = 7;
+/// How long one of them stays, in seconds.
+const DOODLE_LIFE: f32 = 2.2;
+
+/// A small shape that pops up on a beat.
+#[derive(Clone, Copy)]
+struct Doodle {
+    at: P,
+    kind: usize,
+    turn: f32,
+    size: f32,
+    place: f32,
+    age: f32,
+}
+
 /// What the scenes remember from frame to frame.
 struct State {
     time: f32,
@@ -465,8 +494,13 @@ struct State {
     /// The gears before and now, and how far the change has come, 0..1.
     gears: [usize; 2],
     gear_change: f32,
-    /// How far the vectorscope is stretched, sideways and up.
+    /// How much the vectorscope enlarges what differs between left and right, and then everything.
     stretch: P,
+    ribbons: [[P; KNOTS]; RIBBONS],
+    /// Where a spring is that beats set off, and how fast it moves.
+    spring: P,
+    doodles: Vec<Doodle>,
+    doodled: usize,
     /// Where the attractor has got to.
     wanderer: P,
     random: u32,
@@ -532,6 +566,11 @@ impl Stage {
             gears: [1, 0],
             gear_change: 1.0,
             stretch: [2.0, 0.8],
+            ribbons: [[[0.0; 2]; KNOTS]; RIBBONS],
+            spring: [0.0; 2],
+            doodles: Vec::new(),
+            // So that they start somewhere else each time.
+            doodled: (seed % 100) as usize,
             wanderer: [0.1; 2],
             random: seed | 1,
         };
@@ -653,6 +692,154 @@ fn clifford(slow: [f32; 4], fast: [f32; 4]) -> [f32; 4] {
 fn beside([a, b, c, d]: [f32; 4], at: f32) -> [f32; 4] {
     let off = 0.12 * (at - 0.5);
     [a + off, b - off, c + off, d + off]
+}
+
+/// Left against right, turned so that what both play goes up and down and what differs goes sideways.
+/// Drawn point by point that is a nervous scribble, so this follows only the big movements of the
+/// sound, as fat ribbons that swing after them.
+fn vectorscope(a: &Analysis, s: &mut State, ink: &Ink, aspect: f32, dt: f32, life: f32, pen: &mut Pen) {
+    let [left, right] = &a.wave;
+    let wide = aspect.min(1.45);
+    let tall = aspect.min(1.0);
+
+    // The big movements: every knot is the average of the sound around it. The slope from the first
+    // to the last value is taken out, so that the curve closes.
+    let slope = [left, right].map(|wave| wave[N - 1] - wave[0]);
+    let level = |wave: &[f32], slope: f32, i: usize| wave[i] - slope * (i as f32 / (N - 1) as f32 - 0.5);
+    const STEP: usize = N / KNOTS;
+    let mut knots = [[0.0f32; 2]; KNOTS];
+    for (k, knot) in knots.iter_mut().enumerate() {
+        let mut weights = 0.0;
+        for j in 0..STEP * 6 {
+            let i = (k * STEP + N + j - STEP * 3) % N;
+            let weight = 0.5 - 0.5 * (j as f32 / (STEP * 6) as f32 * TAU).cos();
+            let (l, r) = (level(left, slope[0], i), level(right, slope[1], i));
+            knot[0] += (r - l) * weight;
+            knot[1] += (l + r) * weight;
+            weights += weight;
+        }
+        *knot = knot.map(|v| v / weights);
+    }
+    let size = |axis: usize, knots: &[P]| (knots.iter().map(|k| k[axis] * k[axis]).sum::<f32>() / KNOTS as f32).sqrt().max(1e-3);
+    let ease = 1.0 - (-dt / 0.6).exp();
+    // Most music differs little between left and right, so that part is enlarged, up to a point.
+    let want = (size(1, &knots) / size(0, &knots)).min(6.0);
+    s.stretch[0] += (want - s.stretch[0]) * ease;
+    // One voice in the middle would be a line. Set against itself a moment later it is a loop.
+    let shape: [P; KNOTS] = std::array::from_fn(|k| {
+        let later = knots[(k + KNOTS / 4) % KNOTS][1];
+        [knots[k][0] * s.stretch[0] * 0.65 + later * 0.75, knots[k][1]]
+    });
+    let want = (0.32 * a.force.sqrt() / size(1, &shape)).min(4.0);
+    s.stretch[1] += (want - s.stretch[1]) * ease;
+
+    // A beat makes everything bounce.
+    if a.on_beat {
+        s.spring[1] += 3.2 * a.force.sqrt();
+    }
+    let steps = (dt * 120.0).ceil().max(1.0);
+    for _ in 0..steps as usize {
+        let dt = dt / steps;
+        s.spring[1] -= (s.spring[0] * 260.0 + s.spring[1] * 13.0) * dt;
+        s.spring[0] += s.spring[1] * dt;
+    }
+    let bounce = 1.0 + s.spring[0].clamp(-0.5, 0.8);
+
+    // The first ribbon goes after the sound, and the others after the one before.
+    for ribbon in 0..RIBBONS {
+        let ease = 1.0 - (-dt / [0.34, 0.10, 0.12][ribbon]).exp();
+        for k in 0..KNOTS {
+            let to = match ribbon {
+                // Around a ring, so that there is always an opening in the middle.
+                0 => {
+                    let ring = polar(k as f32 / KNOTS as f32 * TAU, 0.24);
+                    [0, 1].map(|axis| shape[k][axis] * s.stretch[1] + ring[axis])
+                }
+                _ => s.ribbons[ribbon - 1][k],
+            };
+            for axis in 0..2 {
+                s.ribbons[ribbon][k][axis] += (to[axis] - s.ribbons[ribbon][k][axis]) * ease;
+            }
+        }
+    }
+
+    let tint = s.tint * 0.02;
+    let (sin, cos) = (0.22 * (s.flow * 0.31).sin()).sin_cos();
+    // What sticks out is bent back in before the edge.
+    let bend = |v: f32, edge: f32| v / (1.0 + (v / edge).powi(4)).powf(0.25);
+    const PARTS: usize = 11;
+    for (ribbon, knots) in s.ribbons.iter().enumerate().rev() {
+        let back = ribbon as f32;
+        let grow = bounce * (1.15 - 0.36 * back);
+        let knot = |k: usize| knots[k % KNOTS];
+        let at = |i: usize| {
+            let (k, t) = (i / PARTS + KNOTS, (i % PARTS) as f32 / PARTS as f32);
+            let (a, b, c, d) = (knot(k - 1), knot(k), knot(k + 1), knot(k + 2));
+            let [x, y]: P = std::array::from_fn(|n| {
+                let (a, b, c, d) = (a[n], b[n], c[n], d[n]);
+                b + 0.5 * t * (c - a + t * (2.0 * a - 5.0 * b + 4.0 * c - d + t * (3.0 * (b - c) + d - a)))
+            });
+            [bend((x * cos - y * sin) * wide * grow, aspect * 0.9), bend((x * sin + y * cos) * tall * grow, 0.88)]
+        };
+        let radius = (0.042 - 0.008 * back) * (1.0 + 0.2 * a.beat.min(1.5));
+        let color = |i: usize| {
+            let along = (i as f32 / (KNOTS * PARTS) as f32 * TAU).sin();
+            ink.at(tint + 0.30 * back + 0.13 * along, 0.85, (1.0 - 0.05 * back) * life)
+        };
+        pen.path((0..=KNOTS * PARTS).map(|i| (at(i), color(i))), radius);
+    }
+
+    // And leaves a shape next to them, each time somewhere else around the middle.
+    s.doodles.retain_mut(|d| {
+        d.age += dt;
+        d.age < DOODLE_LIFE
+    });
+    if a.on_beat && s.doodles.len() < DOODLES {
+        let angle = s.doodled as f32 * 2.399_963 + 0.6;
+        let far = 0.80 + 0.12 * s.random();
+        let size = 0.085 + 0.045 * s.random();
+        let turn = s.random() * TAU;
+        s.doodles.push(Doodle {
+            at: [angle.cos() * far * (aspect - 0.12), angle.sin() * far * 0.92],
+            kind: s.doodled,
+            turn,
+            size: size * tall,
+            place: s.doodled as f32 * 0.19,
+            age: 0.0,
+        });
+        s.doodled = (s.doodled + 1) % 100;
+    }
+    for d in &s.doodles {
+        // It pops up a little too big, and shrinks away at the end.
+        let pop = 1.0 - (-d.age * 9.0).exp() * (d.age * 16.0).cos();
+        let out = ((DOODLE_LIFE - d.age) / 0.7).min(1.0);
+        let size = d.size * pop * out * (0.8 + 0.2 * bounce);
+        let turn = d.turn + 0.5 * (d.age * 2.6).sin();
+        let color = ink.at(tint + d.place, 0.80, 0.95 * out * life);
+        let (sin, cos) = turn.sin_cos();
+        // The corners of every shape fall on one of these points.
+        pen.path((0..=40).map(|i| {
+            let p = doodle(d.kind, i as f32 / 40.0).map(|v| v * size);
+            ([d.at[0] + p[0] * cos - p[1] * sin, d.at[1] + p[0] * sin + p[1] * cos], color)
+        }), 0.014 * tall);
+    }
+}
+
+/// The outline of a shape about 1 in size, for 0..1 along it.
+fn doodle(kind: usize, x: f32) -> P {
+    // Straight from corner to corner.
+    let corners = |count: usize, corner: &dyn Fn(usize) -> P| {
+        let i = ((x * count as f32) as usize).min(count - 1);
+        let (from, to, t) = (corner(i), corner(i + 1), x * count as f32 - i as f32);
+        [from[0] + (to[0] - from[0]) * t, from[1] + (to[1] - from[1]) * t]
+    };
+    match kind % 5 {
+        0 => polar(x * TAU * 2.2, 0.08 + 0.92 * x),
+        1 => corners(10, &|i| polar(i as f32 / 10.0 * TAU + PI / 2.0, if i % 2 == 0 { 1.1 } else { 0.5 })),
+        2 => [2.4 * x - 1.2, 0.38 * (x * TAU * 2.0).sin()],
+        3 => polar(x * TAU, 0.75 + 0.2 * (x * TAU * 5.0).cos()),
+        _ => corners(5, &|i| [i as f32 * 0.5 - 1.25, if i % 2 == 0 { -0.45 } else { 0.45 }]),
+    }
 }
 
 fn draw(scene: Scene, a: &Analysis, s: &mut State, ink: &Ink, aspect: f32, dt: f32, pen: &mut Pen) {
@@ -831,30 +1018,7 @@ fn draw(scene: Scene, a: &Analysis, s: &mut State, ink: &Ink, aspect: f32, dt: f
                 pen.line([x(i), 0.985], [x(i + 1), 0.985], radius, [v.powf(1.6) * 1.8 * life; 3]);
             }
         }
-        Scene::Vectorscope => {
-            // Left against right, turned so that what both play stands upright and what differs goes
-            // sideways. Most music differs little, so each direction is stretched to fill the picture,
-            // up to a point: one voice in the middle should still be a line.
-            let point = |i: usize| [right[i] - left[i], left[i] + right[i]];
-            let mean = (0..N).map(point).fold([0.0; 2], |sum: P, p| [sum[0] + p[0] * p[0], sum[1] + p[1] * p[1]]);
-            for (axis, (size, most)) in [(0.42 * aspect.min(1.3), 9.0), (0.40, 1.6)].into_iter().enumerate() {
-                let want = (size * a.force / (mean[axis] / N as f32).sqrt().max(1e-3)).min(most);
-                s.stretch[axis] += (want - s.stretch[axis]) * (1.0 - (-dt / 0.6).exp());
-            }
-            let point = |i: usize| {
-                // What sticks out is bent back in before the edge.
-                let bend = |v: f32, edge: f32| v / (1.0 + (v / edge).powi(4)).powf(0.25);
-                let [x, y] = point(i);
-                [bend(x * s.stretch[0], aspect * 0.92), bend(y * s.stretch[1], 0.92)]
-            };
-            for i in 1..N {
-                let (from, to) = (point(i - 1), point(i));
-                // Like the beam in a tube, it lights up less where it is fast.
-                let speed = ((to[0] - from[0]).powi(2) + (to[1] - from[1]).powi(2)).sqrt();
-                let light = (0.22 + 1.0 / (1.0 + speed * 14.0)) * life;
-                pen.line(from, to, 0.007 + 0.003 * a.beat, ink.at(0.38 + tint * 0.02 + 0.8 * speed.min(0.4), 0.8, light));
-            }
-        }
+        Scene::Vectorscope => vectorscope(a, s, ink, aspect, dt, life, pen),
         Scene::Epicycles => {
             const ARMS: usize = 10;
             const POINTS: usize = 420;
@@ -1024,6 +1188,24 @@ mod tests {
             for (a, b) in numbers(scene, 0.0, 0.0).iter().zip(numbers(scene, TURNS, TINTS)) {
                 assert!((a - b).abs() < 0.02, "{} jumps from {a} to {b}", scene.name());
             }
+        }
+    }
+
+    #[test]
+    fn the_vectorscope_swings_instead_of_jumping() {
+        const RIBBON: usize = 6 * 11 * KNOTS;
+        for (aspect, force, most) in [(16.0 / 9.0, 1.0, 0.16), (0.5, 4.0, 0.32)] {
+            let mut last: Vec<P> = Vec::new();
+            play(Scene::Vectorscope, 60, aspect, Motion { force, ..Motion::default() }, |_, strokes| {
+                let middle = |q: &[Vertex]| [0, 1].map(|i| (q[0].at[i] + q[2].at[i]) * 0.5);
+                let now: Vec<P> = strokes[..RIBBON * RIBBONS].chunks(6).map(middle).collect();
+                assert!(now.iter().all(|p| p[0].abs() <= aspect && p[1].abs() <= 1.0), "it leaves the picture");
+                for (a, b) in last.iter().zip(&now) {
+                    let far = ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)).sqrt();
+                    assert!(far < most, "it jumps by {far} at once");
+                }
+                last = now;
+            });
         }
     }
 
