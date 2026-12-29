@@ -18,8 +18,8 @@ use crate::gpu::{self, Gpu, Renderer};
 use crate::help::{self, Help};
 use crate::menu::{self, Action, Bar, Menu, news_text};
 use crate::platform;
-use crate::scenes::{Scene, Stage};
-use crate::settings::{Card, Quality, Settings, Updates};
+use crate::scenes::{self, Scene, Stage};
+use crate::settings::{Card, Pool, Quality, Settings, Updates};
 use crate::update::{self, Answer, News, Updater};
 
 /// Silence this long starts the fade to black.
@@ -34,6 +34,7 @@ const CURSOR_HIDES_AFTER: Duration = Duration::from_millis(2500);
 const NAME_SHOWS_FOR: Duration = Duration::from_millis(2200);
 /// Messages in the middle leave after a while, so they don't burn in or keep the screen lit.
 const HINT_SHOWS_FOR: Duration = Duration::from_secs(20);
+const FAVORITE_SHOWS_FOR: Duration = Duration::from_secs(4);
 const NEWS_SHOWS_FOR: Duration = Duration::from_secs(12);
 /// Until there is an answer, which can take a while where the internet is slow.
 const LOOKING_SHOWS_FOR: Duration = Duration::from_secs(120);
@@ -607,12 +608,15 @@ impl Screen {
                     Key::Named(NamedKey::ArrowRight) => self.go_to(self.stage.neighbour(1)),
                     Key::Named(NamedKey::ArrowLeft) => self.go_to(self.stage.neighbour(-1)),
                     Key::Named(NamedKey::Space) if self.bar.alt_is_down() => self.window_menu(egui::pos2(0.0, self.bar_height())),
-                    Key::Named(NamedKey::Space) if !event.repeat => {
-                        let scene = self.stage.random_other();
-                        self.go_to(scene);
-                    }
+                    Key::Named(NamedKey::Space) if !event.repeat => self.go_to_random(),
                     Key::Named(NamedKey::F11 | NamedKey::Enter) | Key::Character("f" | "F") if !event.repeat => {
                         self.toggle_fullscreen();
+                    }
+                    Key::Character("s" | "S") if !event.repeat => {
+                        let before = self.settings.clone();
+                        self.settings.toggle_favorite(self.stage.scene);
+                        self.apply(&before);
+                        self.settings.save();
                     }
                     Key::Character("c" | "C") if !event.repeat => self.panel.open = !self.panel.open,
                     Key::Named(NamedKey::F1) if !event.repeat => self.help.open = !self.help.open,
@@ -656,6 +660,16 @@ impl Screen {
         self.settings.save();
         self.last_shuffle = Instant::now();
         self.name_until = self.last_shuffle + NAME_SHOWS_FOR;
+    }
+
+    /// From the favorites while it plays those, else from all scenes.
+    fn go_to_random(&mut self) {
+        let scene = match self.settings.shuffles() {
+            Some(Pool::Favorites) => self.stage.random_other(self.settings.favorites.iter().copied()),
+            _ => self.stage.random_other(scenes::all()),
+        };
+        // The only favorite may be on already.
+        self.go_to(scene.unwrap_or(self.stage.scene));
     }
 
     fn toggle_fullscreen(&mut self) {
@@ -927,8 +941,7 @@ impl Screen {
         } else if shuffle > 0 && !dark {
             let waited = (now - self.last_shuffle).as_secs();
             if waited > shuffle + 5 || (waited >= shuffle && self.audio.on_beat) {
-                let scene = self.stage.random_other();
-                self.go_to(scene);
+                self.go_to_random();
             }
         }
         self.draw(dt, needs_ui)
@@ -1098,10 +1111,7 @@ impl Screen {
             match action {
                 Action::Go(scene) => self.go_to(scene),
                 Action::Step(step) => self.go_to(self.stage.neighbour(step)),
-                Action::Random => {
-                    let scene = self.stage.random_other();
-                    self.go_to(scene);
-                }
+                Action::Random => self.go_to_random(),
                 Action::Fullscreen => self.toggle_fullscreen(),
                 Action::Customize => self.panel.open = true,
                 Action::Help(topic) => self.help = Help { open: true, topic },
@@ -1346,6 +1356,15 @@ impl Screen {
         }
         if self.settings.knows_flashing != before.knows_flashing {
             self.notice_until = Instant::now() + NOTICE_SHOWS_FOR;
+        }
+        if self.settings.favorites != before.favorites {
+            let scene = self.stage.scene;
+            let (is, was) = (self.settings.favorites.contains(&scene), before.favorites.contains(&scene));
+            // The stars in the menu speak for themselves, and are about other scenes too.
+            if is != was {
+                self.message = format!("{} {} your favorites.", scene.name(), if is { "is now one of" } else { "is no longer one of" });
+                self.message_until = Instant::now() + FAVORITE_SHOWS_FOR;
+            }
         }
         if self.settings.shuffle_seconds != before.shuffle_seconds {
             self.last_shuffle = Instant::now();

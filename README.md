@@ -96,17 +96,18 @@ seizures in people with photosensitive epilepsy. Stipple says so when you first 
 | Go full screen | Double-click, F11, F or Enter (Esc leaves) |
 | Change scene | Left or right arrow |
 | Jump to a random scene | Space |
+| Add the scene to your favorites, or remove it | S |
 | Change speed, colors and more | C |
 | Get help | F1 |
 | Move the window | Drag the picture, or the row with the title |
 
 <div align="center">
-<img src="docs/menu-bar.jpg" alt="Stipple's menus in the title row: File, Listen, Scene, View and Help, and the open Scene menu">
+<img src="docs/menu-bar.jpg" alt="Stipple's menus in the title row: File, Listen, Scene, View and Help, and the open Scene menu with stars for favorites">
 </div>
 
 - **File** starts Stipple when you log in and keeps the display awake.
 - **Listen** chooses [what it listens to](#choose-what-it-listens-to).
-- **Scene** has all scenes, and can change them on a timer.
+- **Scene** has all scenes, [your favorites and random play](#favorites-and-random-play).
 - **View** has **Customize…**, full screen, the title bar, always on top, the frame rate, the graphics card and brightness.
 - **Help** explains all of this without internet, and has updates and **About Stipple**, which shows the version.
 
@@ -116,6 +117,17 @@ Linux your desktop draws the title bar, and the menus are below it.
 The menu bar fades to black together with the picture. In full screen, without a title bar and in very low
 windows it only shows while you move the mouse. To hide it, turn off **View > Menu bar**. Alt or a right-click
 still gets you to the menus.
+
+## Favorites and random play
+
+Click the star next to a scene in the **Scene** menu to add it to your favorites, or press S while it is on.
+**Scene > Favorites** lists them. They are saved on your PC with your other settings.
+
+**Scene > Random play** changes the scene by itself, on a beat:
+
+- **Random all** picks from all scenes.
+- **Random favorites** only picks from your favorites. Space does the same while this is on.
+- Below that you choose how often, from every 30 seconds to every 30 minutes.
 
 ## Make it yours
 

@@ -1,12 +1,12 @@
 //! The menu bar and the right-click menu. Both are made of the same entries.
 
-use egui::{Button, Color32, FocusDirection, Frame, Id, Key, Pos2, Popup, Rect, Sense, Stroke, StrokeKind, Ui, UiBuilder, containers::menu, pos2, vec2};
+use egui::{Button, Color32, FocusDirection, Frame, Id, Key, Pos2, Popup, PopupCloseBehavior, Rect, Sense, Stroke, StrokeKind, Ui, UiBuilder, containers::menu, pos2, vec2};
 
 use crate::audio::{Available, Source};
 use crate::help::Topic;
 use crate::platform;
 use crate::scenes::{GROUPS, Scene};
-use crate::settings::{Card, Quality, Settings, Updates};
+use crate::settings::{Card, Pool, Quality, Settings, Updates};
 use crate::update::{self, News};
 
 /// Whether the menus are in the title bar, which Stipple then draws itself, with its buttons. On
@@ -31,8 +31,10 @@ const SOURCES: f32 = 380.0;
 const ICON: f32 = 34.0;
 const NAME: f32 = 66.0;
 
-const SHUFFLE: [(u32, &str); 6] =
-    [(0, "Off"), (30, "Every 30 seconds"), (60, "Every minute"), (180, "Every 3 minutes"), (600, "Every 10 minutes"), (1800, "Every 30 minutes")];
+const STAR: f32 = 24.0;
+
+const SHUFFLE: [(u32, &str); 5] =
+    [(30, "Every 30 seconds"), (60, "Every minute"), (180, "Every 3 minutes"), (600, "Every 10 minutes"), (1800, "Every 30 minutes")];
 
 /// What the menu asked for, applied once egui is done borrowing.
 pub enum Action {
@@ -294,6 +296,24 @@ fn sign(ui: &Ui, center: Pos2, name: &str) {
     }
 }
 
+/// The font has no stars.
+fn draw_star(ui: &Ui, center: Pos2, color: Color32, filled: bool) {
+    let corner = |i: usize| {
+        let angle = std::f32::consts::PI * (i as f32 / 5.0 - 0.5);
+        center + egui::Vec2::angled(angle) * if i.is_multiple_of(2) { 6.0 } else { 2.7 }
+    };
+    if filled {
+        let mut inside = egui::Mesh::default();
+        inside.colored_vertex(center, color);
+        for i in 0..10 {
+            inside.colored_vertex(corner(i), color);
+            inside.add_triangle(0, i as u32 + 1, (i as u32 + 1) % 10 + 1);
+        }
+        ui.painter().add(inside);
+    }
+    ui.painter().add(egui::Shape::closed_line((0..10).map(corner).collect(), Stroke::new(1.0, color)));
+}
+
 /// A title, with a line under the letter that opens it.
 fn label(title: &str, underline: bool) -> egui::text::LayoutJob {
     let format = egui::TextFormat { color: Color32::from_gray(225), font_id: egui::FontId::proportional(13.0), ..Default::default() };
@@ -319,6 +339,11 @@ fn scrolling(ui: &mut Ui, entries: impl FnOnce(&mut Ui)) {
 /// Where there is no room beside it, egui's own submenus open below their entry, on top of the ones
 /// that follow. This one gets narrower instead.
 fn submenu(ui: &mut Ui, text: &str, entries: impl FnOnce(&mut Ui, f32)) {
+    submenu_with(ui, text, PopupCloseBehavior::CloseOnClick, entries);
+}
+
+/// One that says itself which clicks close it.
+fn submenu_with(ui: &mut Ui, text: &str, closing: PopupCloseBehavior, entries: impl FnOnce(&mut Ui, f32)) {
     let id = menu::SubMenu::id_from_widget_id(ui.next_auto_id());
     let (open, menu) = menu::MenuState::from_ui(ui, |state, stack| (state.open_item == Some(id), stack.unique_id));
     let inactive = ui.visuals().widgets.inactive;
@@ -339,7 +364,7 @@ fn submenu(ui: &mut Ui, text: &str, entries: impl FnOnce(&mut Ui, f32)) {
         let anchor = pos2(place.x - margin.x * 0.5 - GAP, place.y + margin.y * 0.5);
         button.interact_rect = Rect::from_min_max(anchor - vec2(1.0, 0.0), anchor + vec2(0.0, 1.0));
     }
-    menu::SubMenu::new().config(menu::MenuConfig::new().submenu_gap(GAP)).show(ui, &button, |ui| {
+    menu::SubMenu::new().config(menu::MenuConfig::new().submenu_gap(GAP).close_behavior(closing)).show(ui, &button, |ui| {
         let widest = widest - margin.x;
         // Any wider than it already is, and its entries would fill that.
         if ui.available_width() > widest {
@@ -413,6 +438,8 @@ impl Menu<'_> {
             ui.separator();
         }
         self.scenes(ui);
+        ui.separator();
+        self.favorites(ui);
         self.shuffle(ui);
         self.customize(ui);
         self.full_screen(ui);
@@ -446,12 +473,14 @@ impl Menu<'_> {
         ui.set_min_width(190.0);
         self.scenes(ui);
         ui.separator();
+        self.favorites(ui);
+        self.shuffle(ui);
+        ui.separator();
         for (text, keys, action) in [("Next", "Right", Action::Step(1)), ("Previous", "Left", Action::Step(-1)), ("Random", "Space", Action::Random)] {
             if entry(ui, text, keys).clicked() {
                 self.actions.push(action);
             }
         }
-        self.shuffle(ui);
     }
 
     fn view(&mut self, ui: &mut Ui) {
@@ -521,25 +550,79 @@ impl Menu<'_> {
     fn scenes(&mut self, ui: &mut Ui) {
         for (group, scenes) in GROUPS {
             if let [only] = scenes {
-                if ui.selectable_label(*only == self.scene, group).clicked() {
-                    self.actions.push(Action::Go(*only));
-                }
+                self.scene_and_star(ui, *only);
                 continue;
             }
-            submenu(ui, group, |ui, _| {
+            submenu_with(ui, group, PopupCloseBehavior::CloseOnClickOutside, |ui, _| {
                 for &scene in scenes {
-                    if ui.selectable_label(scene == self.scene, scene.name()).clicked() {
-                        self.actions.push(Action::Go(scene));
-                    }
+                    self.scene_and_star(ui, scene);
                 }
             });
         }
     }
 
+    /// An entry for a scene, with a star that adds it to the favorites. Submenus stay open
+    /// after a click on the star, so that several can be added in one go.
+    fn scene_and_star(&mut self, ui: &mut Ui, scene: Scene) {
+        // The spaces keep room for the star.
+        let entry = ui.add(Button::selectable(scene == self.scene, scene.name()).right_text("       "));
+        if entry.clicked() {
+            self.actions.push(Action::Go(scene));
+            ui.close();
+        }
+        let is_favorite = self.settings.favorites.contains(&scene);
+        let place = Rect::from_min_max(pos2(entry.rect.right() - STAR, entry.rect.top()), entry.rect.max);
+        // Not a stop for the arrow keys, which have S and the Favorites menu.
+        let star = ui.interact(place, entry.id.with("star"), Sense::CLICK);
+        star.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, is_favorite, format!("{} is a favorite", scene.name())));
+        let color = match (is_favorite, star.hovered()) {
+            (true, _) => Color32::from_rgb(255, 200, 60),
+            (_, true) => Color32::WHITE,
+            _ => Color32::from_gray(110),
+        };
+        draw_star(ui, pos2(place.right() - 8.0, place.center().y), color, is_favorite);
+        if star.on_hover_text(if is_favorite { "Remove from favorites" } else { "Add to favorites" }).clicked() {
+            self.settings.toggle_favorite(scene);
+        }
+    }
+
+    fn favorites(&mut self, ui: &mut Ui) {
+        submenu_with(ui, "Favorites", PopupCloseBehavior::CloseOnClickOutside, |ui, widest| {
+            ui.set_min_width(190.0_f32.min(widest));
+            let is_favorite = self.settings.favorites.contains(&self.scene);
+            let text = if is_favorite { format!("Remove {}", self.scene.name()) } else { format!("Add {}", self.scene.name()) };
+            if entry(ui, text, "S").clicked() {
+                self.settings.toggle_favorite(self.scene);
+                ui.close();
+            }
+            ui.separator();
+            for scene in self.settings.favorites.clone() {
+                self.scene_and_star(ui, scene);
+            }
+            if self.settings.favorites.is_empty() {
+                ui.weak("Or click a scene's star.");
+            }
+        });
+    }
+
     fn shuffle(&mut self, ui: &mut Ui) {
-        submenu(ui, "Change scene by itself", |ui, _| {
+        submenu(ui, "Random play", |ui, _| {
+            let now = self.settings.shuffles();
+            for (from, label) in [(None, "Off"), (Some(Pool::All), "Random all"), (Some(Pool::Favorites), "Random favorites")] {
+                let possible = from != Some(Pool::Favorites) || !self.settings.favorites.is_empty();
+                let choice = ui.add_enabled(possible, egui::RadioButton::new(now == from, label));
+                if choice.on_disabled_hover_text("Add a scene to your favorites first").clicked() {
+                    self.settings.shuffle(from);
+                    if from.is_some() {
+                        self.actions.push(Action::Random);
+                    }
+                }
+            }
+            ui.separator();
             for (seconds, label) in SHUFFLE {
-                ui.selectable_value(&mut self.settings.shuffle_seconds, seconds, label);
+                if ui.selectable_label(self.settings.shuffle_every() == seconds, label).clicked() {
+                    self.settings.shuffle_seconds = seconds;
+                }
             }
         });
     }

@@ -67,7 +67,8 @@ const TOPICS: [(Topic, &str, &[&str]); 9] = [
         Topic::Looks,
         "Scenes and colors",
         &[
-            "The scenes are under **Scene**. **Change scene by itself** moves on after a while, on a beat.",
+            "The scenes are under **Scene**. Click the star next to a scene to add it to your favorites, or press S while it is on. **Scene > Favorites** lists them.",
+            "**Scene > Random play** moves on by itself after a while, on a beat. **Random all** picks from all scenes, and **Random favorites** only from your favorites. Below that you choose how often.",
             "**View > Customize…** has these for all scenes at once:",
             "**Speed**, **Distance** and **Force** set how fast shapes move, how far they travel, and how hard the music pushes them.",
             "**Colors** goes from the scene's own to one color, colors that go together, a rainbow, or a palette. You can make your own palettes.",
@@ -117,12 +118,13 @@ const TOPICS: [(Topic, &str, &[&str]); 9] = [
     ),
 ];
 
-const KEYS: [(&str, &str); 12] = [
+const KEYS: [(&str, &str); 13] = [
     ("Right-click", "All settings"),
     ("Double-click", "Full screen"),
     ("Drag the picture", "Move the window"),
     ("Left, Right", "Previous or next scene"),
-    ("Space", "Random scene"),
+    ("Space", "Random scene, or random favorite"),
+    ("S", "Add the scene to your favorites, or remove it"),
     ("F11, F or Enter", "Full screen"),
     ("Esc", "Close a panel, or leave full screen"),
     ("C", "Customize"),
