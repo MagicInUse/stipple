@@ -207,7 +207,8 @@ Every update is signed when it is built, and Stipple ignores anything without th
 Stipple is new. The Windows version has been tested on only one PC so far, and the Linux version only
 on virtual screens and in WSL, so reports from other hardware are welcome.
 
-Settings and a log are in `%APPDATA%\Stipple` on Windows and `~/.config/stipple` on Linux. If the picture is broken or the app closes at
+Settings and a log are in `%APPDATA%\Stipple` on Windows and `~/.config/stipple` on Linux. **Help > About** shows
+that folder and opens it. If the picture is broken or the app closes at
 startup, update your graphics driver first. On a PC with two graphics cards, try the other one under
 **View > Graphics card**.
 
