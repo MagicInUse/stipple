@@ -4,7 +4,7 @@ use egui::{Color32, RichText, Ui, vec2};
 
 use crate::menu::readable;
 use crate::platform;
-use crate::settings::{folder, log_folder_hint};
+use crate::settings::{folder, folder_hint};
 use crate::update;
 
 const MAKER: &str = "https://magicapps.dev";
@@ -192,7 +192,7 @@ impl Help {
                         report(ui);
                         show_log(ui);
                     });
-                    if let Some(hint) = log_folder_hint() {
+                    if let Some(hint) = folder_hint() {
                         ui.weak(format!("Settings and logs are in {hint}."));
                     }
                 }
@@ -230,6 +230,13 @@ pub fn about(ui: &mut Ui, open: &mut bool, icon: &mut Option<egui::TextureHandle
                 link(ui, "Licenses of its parts", &format!("{REPOSITORY}/blob/v{}/licenses/THIRD-PARTY.txt", update::CURRENT));
             });
             ui.separator();
+            if let (Some(folder), Some(hint)) = (folder(), folder_hint()) {
+                ui.label("Your favorites and settings stay on this computer:");
+                if ui.link(hint).on_hover_text(format!("Opens {}", folder.display())).clicked() {
+                    platform::open(folder.as_os_str());
+                }
+                ui.separator();
+            }
             ui.weak("Some scenes flash quickly, which can trigger seizures in people with photosensitive epilepsy.");
             ui.add_space(2.0);
             ui.horizontal_wrapped(|ui| {

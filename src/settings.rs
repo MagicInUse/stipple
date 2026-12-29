@@ -1,6 +1,6 @@
 //! Choices remembered between runs, stored as JSON in the user's config folder.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -210,13 +210,17 @@ pub fn folder() -> Option<PathBuf> {
 }
 
 /// That folder the way people type it.
-pub fn log_folder_hint() -> Option<&'static str> {
+pub fn folder_hint() -> Option<String> {
     if cfg!(windows) {
-        Some(r"%APPDATA%\Stipple")
-    } else if cfg!(target_os = "linux") {
-        Some("~/.config/stipple")
-    } else {
-        None
+        return Some(r"%APPDATA%\Stipple".into());
+    }
+    Some(from_home(&folder()?, std::env::var_os("HOME").map(PathBuf::from).as_deref()))
+}
+
+fn from_home(folder: &Path, home: Option<&Path>) -> String {
+    match home.and_then(|h| folder.strip_prefix(h).ok()) {
+        Some(inside) => format!("~/{}", inside.display()),
+        None => folder.display().to_string(),
     }
 }
 
@@ -294,6 +298,16 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(unix)]
+    fn the_folder_is_shown_from_home() {
+        let shown = |folder: &str, home: Option<&str>| from_home(Path::new(folder), home.map(Path::new));
+        assert_eq!(shown("/home/ada/.config/stipple", Some("/home/ada")), "~/.config/stipple");
+        assert_eq!(shown("/srv/config/stipple", Some("/home/ada")), "/srv/config/stipple");
+        assert_eq!(shown("/home/adam/stipple", Some("/home/ada")), "/home/adam/stipple");
+        assert_eq!(shown("/srv/config/stipple", None), "/srv/config/stipple");
+    }
 
     #[test]
     fn missing_fields_use_defaults() {
