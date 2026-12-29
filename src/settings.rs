@@ -8,6 +8,9 @@ use crate::audio::Source;
 use crate::scenes::Scene;
 use crate::style::{self, Colors, Motion};
 
+/// How long a scene stays until the user chooses.
+const SHUFFLE_SECONDS: u32 = 60;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub enum Quality {
     Saver,
@@ -90,14 +93,29 @@ impl Updates {
     }
 }
 
+/// What random scenes are picked from.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub enum Pool {
+    #[default]
+    All,
+    Favorites,
+}
+
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub source: Source,
     #[serde(deserialize_with = "known_scene")]
     pub scene: Scene,
+    /// In the order they were added.
+    #[serde(deserialize_with = "known_scenes")]
+    pub favorites: Vec<Scene>,
     /// Seconds between automatic scene changes; 0 stays on one scene.
     pub shuffle_seconds: u32,
+    /// What that was before it was turned off.
+    pub shuffle_before: u32,
+    #[serde(deserialize_with = "lenient")]
+    pub shuffle_from: Pool,
     pub quality: Quality,
     pub card: Card,
     /// A card that was picked in the menu and has not drawn a picture yet, and whether a start
@@ -129,7 +147,10 @@ impl Default for Settings {
         Self {
             source: Source::Everything,
             scene: Scene::Equalizer,
+            favorites: Vec::new(),
             shuffle_seconds: 0,
+            shuffle_before: SHUFFLE_SECONDS,
+            shuffle_from: Pool::All,
             quality: Quality::Balanced,
             card: Card::Auto,
             card_on_trial: None,
@@ -156,6 +177,17 @@ impl Default for Settings {
 fn known_scene<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Scene, D::Error> {
     let value = serde_json::Value::deserialize(from)?;
     Ok(serde_json::from_value(value).unwrap_or(Settings::default().scene))
+}
+
+fn known_scenes<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Vec<Scene>, D::Error> {
+    let values: Vec<serde_json::Value> = lenient(from)?;
+    let mut scenes = Vec::new();
+    for scene in values.into_iter().filter_map(|v| serde_json::from_value(v).ok()) {
+        if !scenes.contains(&scene) {
+            scenes.push(scene);
+        }
+    }
+    Ok(scenes)
 }
 
 /// The same for any choice that a later version may know more of.
@@ -189,6 +221,44 @@ pub fn log_folder_hint() -> Option<&'static str> {
 }
 
 impl Settings {
+    /// Adds a scene to the favorites, or takes it out.
+    pub fn toggle_favorite(&mut self, scene: Scene) {
+        if self.favorites.contains(&scene) {
+            self.favorites.retain(|&s| s != scene);
+        } else {
+            self.favorites.push(scene);
+        }
+        self.tidy_shuffle();
+    }
+
+    /// How long a scene stays when they change by themselves, also while they don't.
+    pub fn shuffle_every(&self) -> u32 {
+        if self.shuffle_seconds > 0 { self.shuffle_seconds } else { self.shuffle_before }
+    }
+
+    /// Changes scenes by itself from now on, or stops doing so.
+    pub fn shuffle(&mut self, from: Option<Pool>) {
+        let every = self.shuffle_every();
+        self.shuffle_before = every;
+        self.shuffle_seconds = if from.is_some() { every } else { 0 };
+        self.shuffle_from = from.unwrap_or(self.shuffle_from);
+    }
+
+    /// What it is picking scenes from by itself, if it does.
+    pub fn shuffles(&self) -> Option<Pool> {
+        (self.shuffle_seconds > 0).then_some(self.shuffle_from)
+    }
+
+    /// Without favorites there is nothing to pick from them.
+    fn tidy_shuffle(&mut self) {
+        if self.favorites.is_empty() {
+            self.shuffle_from = Pool::All;
+        }
+        if self.shuffle_before == 0 {
+            self.shuffle_before = SHUFFLE_SECONDS;
+        }
+    }
+
     pub fn updates(&self) -> Updates {
         self.updates.unwrap_or(Updates::Never)
     }
@@ -204,6 +274,7 @@ impl Settings {
             log::warn!("ignoring settings.json: {e}");
             Self::default()
         });
+        settings.tidy_shuffle();
         style::tidy(&mut settings.motion, &mut settings.colors);
         settings.size = settings.size.map(|s| s.clamp(160, 16_384));
         settings.brightness = settings.brightness.clamp(0.1, 1.0);
@@ -234,6 +305,44 @@ mod tests {
     fn an_unknown_scene_keeps_the_other_settings() {
         let s: Settings = serde_json::from_str(r#"{"scene":"Gone","brightness":0.5}"#).unwrap();
         assert_eq!(s, Settings { brightness: 0.5, ..Settings::default() });
+    }
+
+    #[test]
+    fn unknown_favorites_keep_the_others() {
+        let s = Settings::read(r#"{"favorites":["Loops","Gone",3,"Tunnel","Loops"],"shuffle_from":"Favorites","brightness":0.5}"#);
+        assert_eq!((s.favorites, s.shuffle_from, s.brightness), (vec![Scene::Loops, Scene::Tunnel], Pool::Favorites, 0.5));
+        let s = Settings::read(r#"{"favorites":["Gone"],"shuffle_from":"Favorites","shuffle_before":0,"brightness":0.5}"#);
+        assert_eq!(s, Settings { brightness: 0.5, ..Settings::default() });
+        let s = Settings::read(r#"{"favorites":"Loops","shuffle_from":"Neither","brightness":0.5}"#);
+        assert_eq!(s, Settings { brightness: 0.5, ..Settings::default() });
+    }
+
+    #[test]
+    fn shuffling_goes_on_after_an_update() {
+        let s = Settings::read(r#"{"shuffle_seconds":180}"#);
+        assert_eq!((s.shuffles(), s.shuffle_every()), (Some(Pool::All), 180));
+        assert_eq!(Settings::read(r#"{"shuffle_seconds":0}"#).shuffles(), None);
+    }
+
+    #[test]
+    fn shuffling_remembers_how_often() {
+        let mut s = Settings { shuffle_seconds: 600, ..Settings::default() };
+        s.shuffle(None);
+        assert_eq!((s.shuffles(), s.shuffle_every()), (None, 600));
+        s.shuffle(Some(Pool::All));
+        assert_eq!((s.shuffles(), s.shuffle_seconds), (Some(Pool::All), 600));
+    }
+
+    #[test]
+    fn without_favorites_it_picks_from_all() {
+        let mut s = Settings::default();
+        s.toggle_favorite(Scene::Loops);
+        s.toggle_favorite(Scene::Tunnel);
+        s.shuffle(Some(Pool::Favorites));
+        s.toggle_favorite(Scene::Loops);
+        assert_eq!((&s.favorites[..], s.shuffles()), (&[Scene::Tunnel][..], Some(Pool::Favorites)));
+        s.toggle_favorite(Scene::Tunnel);
+        assert_eq!((s.favorites.len(), s.shuffles()), (0, Some(Pool::All)));
     }
 
     #[test]

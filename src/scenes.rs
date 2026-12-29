@@ -567,9 +567,11 @@ impl Stage {
         scenes[(here + step).rem_euclid(scenes.len() as isize) as usize]
     }
 
-    pub fn random_other(&mut self) -> Scene {
-        let others: Vec<Scene> = all().filter(|&s| s != self.scene).collect();
-        others[(self.state.random() * others.len() as f32) as usize % others.len()]
+    /// One of these scenes, but not the one that is on. None if there is no other.
+    pub fn random_other(&mut self, from: impl IntoIterator<Item = Scene>) -> Option<Scene> {
+        let others: Vec<Scene> = from.into_iter().filter(|&s| s != self.scene).collect();
+        let pick = (self.state.random() * others.len() as f32) as usize;
+        others.get(pick.min(others.len().saturating_sub(1))).copied()
     }
 
     pub fn frame(
